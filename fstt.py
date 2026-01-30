@@ -553,18 +553,30 @@ class FinalizeEffect:
     - Автовставка если включена
     """
 
-    def __init__(self, clipboard, paste, glib_module, config):
+    def __init__(
+        self,
+        clipboard,
+        paste,
+        glib_module,
+        config,
+        window_detector=None,
+        paste_rules=None,
+    ):
         """
         Args:
             clipboard: Реализация ClipboardProtocol
             paste: Реализация PasteProtocol
             glib_module: Модуль GLib для timeout_add
             config: AppConfig для задержек
+            window_detector: Реализация WindowDetectorProtocol для определения активного окна
+            paste_rules: PasteRulesConfig для выбора метода вставки
         """
         self.clipboard = clipboard
         self.paste = paste
         self.GLib = glib_module
         self.config = config
+        self.window_detector = window_detector
+        self.paste_rules = paste_rules
 
     def smart_process(self, state: State, text: str) -> str:
         """Применить умную обработку текста если включена"""
@@ -590,7 +602,25 @@ class FinalizeEffect:
         # Автовставка если включена
         if state.auto_paste:
             delay_ms = self.config.settings.PASTE_DELAY_MS
-            self.GLib.timeout_add(delay_ms, lambda: (self.paste.paste(), False)[1])
+
+            # Определить метод вставки на основе активного окна
+            paste_method = None
+            if self.window_detector and self.paste_rules:
+                app_id = self.window_detector.get_active_app_id()
+                if app_id:
+                    paste_method = self.paste_rules.get_paste_method(app_id)
+                else:
+                    paste_method = self.paste_rules.default_method
+
+            # Передать метод вставки в callback
+            def paste_callback():
+                if paste_method:
+                    self.paste.paste(paste_method)
+                else:
+                    self.paste.paste()
+                return False
+
+            self.GLib.timeout_add(delay_ms, paste_callback)
             log(f"⌨️  Авто-вставка запланирована ({delay_ms}ms)")
 
     def handle(
@@ -2255,6 +2285,10 @@ class RecognitionWindow:
 
         speech, clipboard, paste, post_processing = factory.create_all_services(config)
 
+        # Создаём дополнительные сервисы для детекции окна и правил вставки
+        window_detector = factory.create_window_detector()
+        paste_rules = PasteRulesConfig()
+
         # Создаём один экземпляр MonitorManager для всех нужд
         monitor_manager = MonitorManager(config=config)
 
@@ -2271,7 +2305,9 @@ class RecognitionWindow:
             StartRecordingEffect(speech),
             ASREffect(speech, AsyncTaskRunner),
             # LLMEffect(post_processing, AsyncTaskRunner),  # TODO: LLM post-processing disabled - model toggle repurposed for ASR selection
-            FinalizeEffect(clipboard, paste, GLib, config),
+            FinalizeEffect(
+                clipboard, paste, GLib, config, window_detector, paste_rules
+            ),
             RestartEffect(speech, AsyncTaskRunner, AppSettings.RESTART_DELAY_SEC),
             SettingsPersistenceEffect(settings_file),
             WindowPersistenceEffect(
