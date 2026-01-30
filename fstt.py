@@ -1175,6 +1175,14 @@ class PasteProtocol(Protocol):
         ...
 
 
+class WindowDetectorProtocol(Protocol):
+    """Протокол для сервиса определения активного окна"""
+
+    def get_active_app_id(self) -> Optional[str]:
+        """Возвращает ID активного приложения или None при ошибке"""
+        ...
+
+
 class SpeechProtocol(Protocol):
     """Протокол для сервиса записи и распознавания речи"""
 
@@ -1599,11 +1607,15 @@ class ServiceFactory:
         """Создаёт сервис распознавания речи"""
         return self.speech_class(config)
 
-    def create_post_processing(self, config: "AppConfig") -> PostProcessingProtocol:
-        """Создаёт сервис пост-обработки"""
-        return self.post_processing_class(config)
+     def create_post_processing(self, config: "AppConfig") -> PostProcessingProtocol:
+         """Создаёт сервис пост-обработки"""
+         return self.post_processing_class(config)
 
-    def create_all_services(
+     def create_window_detector(self, binary_path: Optional[str] = None) -> WindowDetectorProtocol:
+         """Создаёт сервис определения активного окна"""
+         return WindowDetector(binary_path)
+
+     def create_all_services(
         self, config: "AppConfig"
     ) -> tuple[
         SpeechProtocol, ClipboardProtocol, PasteProtocol, PostProcessingProtocol
@@ -1740,24 +1752,46 @@ class ClipboardService:
 class PasteService:
     """Сервис для вставки текста через эмуляцию клавиатуры (wtype)"""
 
-    def __init__(self, copy_method: str):
+    def __init__(self, copy_method: str = None):
         """
         Инициализация сервиса вставки
 
         Args:
-            copy_method: Метод копирования ("clipboard", "primary")
+            copy_method: Метод копирования ("clipboard", "primary") - опционально для обратной совместимости
         """
         self.copy_method = copy_method
 
-    def paste(self):
-        """Эмулирует вставку текста в зависимости от настройки copy_method"""
-        if self.copy_method == "primary":
-            return self._paste_primary()
-        elif self.copy_method == "clipboard":
-            return self._paste_clipboard()
+    def paste(self, method: str = None) -> bool:
+        """
+        Эмулирует вставку текста с выбором метода
+
+        Args:
+            method: Метод вставки ("ctrl_v", "ctrl_shift_v", "shift_insert")
+                   Если None, используется self.copy_method для обратной совместимости
+
+        Returns:
+            bool: True если вставка прошла успешно, иначе False
+        """
+        if method is None:
+            # Обратная совместимость - используем copy_method
+            if self.copy_method == "primary":
+                return self._paste_primary()
+            elif self.copy_method == "clipboard":
+                return self._paste_clipboard()
+            else:
+                log(f"⚠️  Неизвестный метод копирования: {self.copy_method}")
+                return self._paste_clipboard()
         else:
-            log(f"⚠️  Неизвестный метод копирования: {self.copy_method}")
-            return self._paste_clipboard()
+            # Новый подход с явным выбором метода
+            if method == "ctrl_v":
+                return self._paste_clipboard()
+            elif method == "ctrl_shift_v":
+                return self._paste_ctrl_shift_v()
+            elif method == "shift_insert":
+                return self._paste_primary()
+            else:
+                log(f"⚠️  Неизвестный метод вставки: {method}")
+                return False
 
     def _paste_clipboard(self):
         """Эмулирует нажатие Ctrl+V для вставки из стандартного буфера обмена"""
@@ -1769,6 +1803,36 @@ class PasteService:
             # wtype -M ctrl -k v -m ctrl
             subprocess.run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=True)
             log("⌨️  Выполнена вставка из clipboard (Ctrl+V) через wtype")
+            return True
+        except Exception as e:
+            log(f"❌ Ошибка при выполнении wtype: {e}")
+            return False
+
+    def _paste_ctrl_shift_v(self):
+        """Эмулирует нажатие Ctrl+Shift+V для вставки текста в некоторые приложения"""
+        if not shutil.which("wtype"):
+            log("⚠️  wtype не найден. Установите wtype: sudo pacman -S wtype")
+            return False
+
+        try:
+            # wtype -M ctrl -M shift -k v -m shift -m ctrl
+            subprocess.run(
+                [
+                    "wtype",
+                    "-M",
+                    "ctrl",
+                    "-M",
+                    "shift",
+                    "-k",
+                    "v",
+                    "-m",
+                    "shift",
+                    "-m",
+                    "ctrl",
+                ],
+                check=True,
+            )
+            log("⌨️  Выполнена вставка Ctrl+Shift+V через wtype")
             return True
         except Exception as e:
             log(f"❌ Ошибка при выполнении wtype: {e}")
@@ -1790,6 +1854,58 @@ class PasteService:
         except Exception as e:
             log(f"❌ Ошибка при выполнении wtype: {e}")
             return False
+
+
+class WindowDetector:
+    """Сервис для определения активного окна через cosmic-active-window"""
+
+    def __init__(self, binary_path: Optional[str] = None):
+        """
+        Инициализация детектора активного окна
+
+        Args:
+            binary_path: Явный путь к бинарнику, или None для автопоиска
+        """
+        self.binary_path = binary_path or self._resolve_binary_path()
+
+    def _resolve_binary_path(self) -> Optional[str]:
+        """Ищет бинарник cosmic-active-window по приоритету"""
+        # 1. Проверяем tools/cosmic-active-window/target/release/cosmic-active-window
+        release_path = "tools/cosmic-active-window/target/release/cosmic-active-window"
+        if os.path.exists(release_path):
+            return os.path.abspath(release_path)
+
+        # 2. Проверяем в PATH
+        which_result = shutil.which("cosmic-active-window")
+        if which_result:
+            return which_result
+
+        return None
+
+    def get_active_app_id(self) -> Optional[str]:
+        """
+        Получает ID активного приложения
+
+        Returns:
+            str: ID приложения (напр. 'Alacritty')
+            None: При ошибке выполнения, таймауте или отсутствии бинарника
+        """
+        if not self.binary_path:
+            return None
+
+        try:
+            result = subprocess.run(
+                [self.binary_path],
+                capture_output=True,
+                text=True,
+                timeout=0.1,
+            )
+            if result.returncode == 0:
+                app_id = result.stdout.strip()
+                return app_id if app_id else None
+            return None
+        except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+            return None
 
 
 class SpeechService:
