@@ -1333,6 +1333,51 @@ class AppSettings:
     RESTART_DELAY_SEC = get_env_float("FSTT_RECORD_RESTART_DELAY_SEC", 0.1)
 
 
+class PasteRulesConfig:
+    """Настройки правил вставки текста для разных приложений"""
+
+    def __init__(self):
+        """Инициализирует конфиг правил вставки из переменных окружения"""
+        self.default_method = os.environ.get("FSTT_PASTE_DEFAULT_METHOD", "ctrl_v")
+
+        # Парсим comma-separated list для terminal apps
+        terminal_apps_str = os.environ.get("FSTT_PASTE_TERMINAL_APPS", "")
+        self.terminal_apps = [
+            app.strip().lower() for app in terminal_apps_str.split(",") if app.strip()
+        ]
+
+        # Парсим comma-separated list для shift_insert apps
+        shift_insert_apps_str = os.environ.get("FSTT_PASTE_SHIFT_INSERT_APPS", "")
+        self.shift_insert_apps = [
+            app.strip().lower()
+            for app in shift_insert_apps_str.split(",")
+            if app.strip()
+        ]
+
+    def get_paste_method(self, app_id: str) -> str:
+        """
+        Определяет метод вставки для указанного приложения
+
+        Args:
+            app_id: Идентификатор приложения (case-insensitive)
+
+        Returns:
+            Метод вставки: 'ctrl_v', 'ctrl_shift_v', или 'shift_insert'
+        """
+        app_id_lower = app_id.lower()
+
+        # Проверяем терминальные приложения (priority 1)
+        if app_id_lower in self.terminal_apps:
+            return "ctrl_shift_v"
+
+        # Проверяем приложения с shift_insert (priority 2)
+        if app_id_lower in self.shift_insert_apps:
+            return "shift_insert"
+
+        # Возвращаем метод по умолчанию
+        return self.default_method
+
+
 class WindowPositionPersistence:
     """Управление сохранением и загрузкой позиции окна для каждого монитора отдельно"""
 
