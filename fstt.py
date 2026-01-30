@@ -1607,15 +1607,17 @@ class ServiceFactory:
         """Создаёт сервис распознавания речи"""
         return self.speech_class(config)
 
-     def create_post_processing(self, config: "AppConfig") -> PostProcessingProtocol:
-         """Создаёт сервис пост-обработки"""
-         return self.post_processing_class(config)
+    def create_post_processing(self, config: "AppConfig") -> PostProcessingProtocol:
+        """Создаёт сервис пост-обработки"""
+        return self.post_processing_class(config)
 
-     def create_window_detector(self, binary_path: Optional[str] = None) -> WindowDetectorProtocol:
-         """Создаёт сервис определения активного окна"""
-         return WindowDetector(binary_path)
+    def create_window_detector(
+        self, binary_path: Optional[str] = None
+    ) -> WindowDetectorProtocol:
+        """Создаёт сервис определения активного окна"""
+        return WindowDetector(binary_path)
 
-     def create_all_services(
+    def create_all_services(
         self, config: "AppConfig"
     ) -> tuple[
         SpeechProtocol, ClipboardProtocol, PasteProtocol, PostProcessingProtocol
