@@ -207,3 +207,5 @@ marimo/_lsp/
 __marimo__/
 /recording.wav
 .idea
+.sisyphus
+.venv*

@@ -593,8 +593,29 @@ class FinalizeEffect:
 
     def copy_paste(self, state: State, text: str) -> None:
         """Копировать текст и опционально вставить"""
+        # Определить метод вставки на основе активного окна (нужно ДО копирования)
+        paste_method = None
+        app_id = None
+        if state.auto_paste and self.window_detector and self.paste_rules:
+            log("🪟 FinalizeEffect: Определяем активное окно...")
+            app_id = self.window_detector.get_active_app_id()
+            if app_id:
+                paste_method = self.paste_rules.get_paste_method(app_id)
+                log(
+                    f"✅ FinalizeEffect: Выбран метод вставки '{paste_method}' для '{app_id}'"
+                )
+            else:
+                paste_method = self.paste_rules.default_method
+                log(
+                    f"ℹ️  FinalizeEffect: Активное окно не определено, используем метод по умолчанию '{paste_method}'"
+                )
+
         # Копировать в соответствующий буфер обмена
-        if state.copy_method == "clipboard":
+        # shift_insert требует primary selection, остальные — clipboard
+        if paste_method == "shift_insert":
+            self.clipboard.copy_primary(text)
+            log("📋 Скопировано в primary selection (для shift_insert)")
+        elif state.copy_method == "clipboard":
             self.clipboard.copy_standard(text)
         else:
             self.clipboard.copy_primary(text)
@@ -602,15 +623,6 @@ class FinalizeEffect:
         # Автовставка если включена
         if state.auto_paste:
             delay_ms = self.config.settings.PASTE_DELAY_MS
-
-            # Определить метод вставки на основе активного окна
-            paste_method = None
-            if self.window_detector and self.paste_rules:
-                app_id = self.window_detector.get_active_app_id()
-                if app_id:
-                    paste_method = self.paste_rules.get_paste_method(app_id)
-                else:
-                    paste_method = self.paste_rules.default_method
 
             # Передать метод вставки в callback
             def paste_callback():
@@ -1392,6 +1404,14 @@ class PasteRulesConfig:
             if app.strip()
         ]
 
+        # Логирование конфигурации
+        log(f"📋 PasteRulesConfig: Метод по умолчанию = '{self.default_method}'")
+        log(f"📋 PasteRulesConfig: Терминалы = {self.terminal_apps}")
+        if self.shift_insert_apps:
+            log(
+                f"📋 PasteRulesConfig: Shift+Insert приложения = {self.shift_insert_apps}"
+            )
+
     def get_paste_method(self, app_id: str) -> str:
         """
         Определяет метод вставки для указанного приложения
@@ -1403,16 +1423,28 @@ class PasteRulesConfig:
             Метод вставки: 'ctrl_v', 'ctrl_shift_v', или 'shift_insert'
         """
         app_id_lower = app_id.lower()
+        log(
+            f"🎯 PasteRulesConfig: Определяем метод для app_id='{app_id}' (normalized: '{app_id_lower}')"
+        )
 
         # Проверяем терминальные приложения (priority 1)
         if app_id_lower in self.terminal_apps:
+            log(
+                f"✅ PasteRulesConfig: '{app_id}' найден в терминалах → метод 'ctrl_shift_v'"
+            )
             return "ctrl_shift_v"
 
         # Проверяем приложения с shift_insert (priority 2)
         if app_id_lower in self.shift_insert_apps:
+            log(
+                f"✅ PasteRulesConfig: '{app_id}' найден в shift_insert → метод 'shift_insert'"
+            )
             return "shift_insert"
 
         # Возвращаем метод по умолчанию
+        log(
+            f"ℹ️  PasteRulesConfig: '{app_id}' не найден в списках → метод по умолчанию '{self.default_method}'"
+        )
         return self.default_method
 
 
@@ -1905,13 +1937,17 @@ class WindowDetector:
         # 1. Проверяем tools/cosmic-active-window/target/release/cosmic-active-window
         release_path = "tools/cosmic-active-window/target/release/cosmic-active-window"
         if os.path.exists(release_path):
-            return os.path.abspath(release_path)
+            abs_path = os.path.abspath(release_path)
+            log(f"🔍 WindowDetector: Найден бинарник по пути: {abs_path}")
+            return abs_path
 
         # 2. Проверяем в PATH
         which_result = shutil.which("cosmic-active-window")
         if which_result:
+            log(f"🔍 WindowDetector: Найден бинарник в PATH: {which_result}")
             return which_result
 
+        log("⚠️  WindowDetector: Бинарник cosmic-active-window не найден")
         return None
 
     def get_active_app_id(self) -> Optional[str]:
@@ -1923,9 +1959,11 @@ class WindowDetector:
             None: При ошибке выполнения, таймауте или отсутствии бинарника
         """
         if not self.binary_path:
+            log("⚠️  WindowDetector: Бинарник не найден, пропускаем определение окна")
             return None
 
         try:
+            log(f"🔍 WindowDetector: Запускаем {self.binary_path}...")
             result = subprocess.run(
                 [self.binary_path],
                 capture_output=True,
@@ -1934,9 +1972,25 @@ class WindowDetector:
             )
             if result.returncode == 0:
                 app_id = result.stdout.strip()
-                return app_id if app_id else None
+                if app_id:
+                    log(f"✅ WindowDetector: Получен app_id = '{app_id}'")
+                    return app_id
+                else:
+                    log("⚠️  WindowDetector: Бинарник вернул пустой вывод")
+                    return None
+            else:
+                log(f"⚠️  WindowDetector: Бинарник вернул код {result.returncode}")
+                if result.stderr:
+                    log(f"   Stderr: {result.stderr.strip()}")
+                return None
+        except subprocess.TimeoutExpired:
+            log("⚠️  WindowDetector: Таймаут при выполнении бинарника")
             return None
-        except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+        except FileNotFoundError:
+            log("⚠️  WindowDetector: Файл бинарника не найден")
+            return None
+        except Exception as e:
+            log(f"⚠️  WindowDetector: Ошибка выполнения: {e}")
             return None
 
 
