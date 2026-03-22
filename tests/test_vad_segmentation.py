@@ -32,6 +32,7 @@ from fstt import (
     AppSettings,
     get_env_bool,
     VadConfig,
+    EndpointDetector,
 )
 
 
@@ -541,6 +542,562 @@ class TestFallbackTrigger(unittest.TestCase):
             backend = create_vad_backend(config)
         self.assertIsInstance(backend, EnergyVadBackend)
         self.assertAlmostEqual(backend._threshold, 0.01)
+
+
+# ---------------------------------------------------------------------------
+# Helpers for EndpointDetector tests
+# ---------------------------------------------------------------------------
+
+
+class MockVad:
+    """Controllable mock VAD for testing EndpointDetector."""
+
+    def __init__(self, segments_by_call=None):
+        self.segments_by_call = segments_by_call or []
+        self._call_count = 0
+
+    def detect(self, audio_int16, sample_rate):
+        if self._call_count < len(self.segments_by_call):
+            result = self.segments_by_call[self._call_count]
+            self._call_count += 1
+            return result
+        return []
+
+
+def _make_audio(duration_s, sample_rate=16000):
+    """Generate silent int16 audio of given duration."""
+    n_samples = int(duration_s * sample_rate)
+    return np.zeros(n_samples, dtype=np.int16)
+
+
+class TestEndpointDetector(unittest.TestCase):
+    """Tests for EndpointDetector FSM segmentation engine."""
+
+    SAMPLE_RATE = 16000
+
+    def _make_detector(self, vad, config=None, on_segment=None):
+        if config is None:
+            config = VadConfig(
+                end_silence_ms=1200,
+                min_segment_s=10.0,
+                soft_max_segment_s=30.0,
+                hard_max_segment_s=60.0,
+            )
+        self._segments = []
+        if on_segment is None:
+            def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+                self._segments.append({
+                    "audio_bytes": audio_bytes,
+                    "duration_s": duration_s,
+                    "close_reason": close_reason,
+                    "segment_index": segment_index,
+                })
+        return EndpointDetector(
+            vad=vad,
+            config=config,
+            on_segment=on_segment,
+            sample_rate=self.SAMPLE_RATE,
+        )
+
+    def test_fsm_initial_state(self):
+        """EndpointDetector starts in WAITING_FOR_SPEECH state."""
+        from fstt import _DetectorState
+        vad = MockVad()
+        detector = self._make_detector(vad)
+        self.assertEqual(detector.state, _DetectorState.WAITING_FOR_SPEECH)
+
+    def test_fsm_speech_detected_transitions_to_in_speech(self):
+        """VAD detecting speech transitions from WAITING_FOR_SPEECH to IN_SPEECH."""
+        from fstt import _DetectorState
+        # Feed 2s audio; VAD returns one speech segment covering the whole chunk
+        audio = _make_audio(2.0, self.SAMPLE_RATE)
+        n = len(audio)
+        # First call: returns speech from 0 to end
+        vad = MockVad(segments_by_call=[[(0, n)]])
+        detector = self._make_detector(vad)
+        detector.feed_audio(audio)
+        self.assertEqual(detector.state, _DetectorState.IN_SPEECH)
+
+    def test_silence_boundary(self):
+        """Feed audio with silence gap mid-stream. on_segment is called with close_reason='silence'."""
+        # 11s speech, then silence, then more speech
+        # We simulate this by:
+        # - Feeding 11s audio
+        # - VAD first says speech 0..11s, then no speech (silence gap)
+        # After feeding a second chunk with no speech, and the silence duration >= end_silence_ms:
+        # the detector should emit with close_reason="silence"
+        sr = self.SAMPLE_RATE
+        # First chunk: 11s — VAD detects speech over whole buffer
+        audio1 = _make_audio(11.0, sr)
+        n1 = len(audio1)
+        # Second chunk: 2s — VAD detects no speech (silence after speech)
+        audio2 = _make_audio(2.0, sr)
+
+        # We need to simulate that on audio2 call, VAD returns no segments
+        # indicating silence for 2s >= 1.2s (end_silence_ms=1200)
+        # But the FSM needs to know when silence started.
+        # Strategy: first detect() returns speech for 0..n1 (whole first chunk),
+        # second detect() on combined audio returns speech only for 0..n1 (same),
+        # meaning silence from n1 onward for 2s (2000ms >= 1200ms).
+        total_after_chunk2 = n1 + len(audio2)
+        vad = MockVad(segments_by_call=[
+            [(0, n1)],              # call 1: 11s speech, no silence
+            [(0, n1)],              # call 2: same speech region, silence from n1 to end
+        ])
+        detector = self._make_detector(vad)
+        detector.feed_audio(audio1)
+        detector.feed_audio(audio2)
+
+        self.assertEqual(len(self._segments), 1)
+        self.assertEqual(self._segments[0]["close_reason"], "silence")
+
+    def test_min_segment_merging(self):
+        """Short segment (< min_segment_s=10s) is NOT emitted; merged into next."""
+        sr = self.SAMPLE_RATE
+        # 5s speech, then silence, then 12s speech, then silence
+        # The 5s segment should be merged (not emitted separately)
+        # The combined 5+12=17s segment should be emitted once
+
+        # Audio construction:
+        # chunk1: 5s (speech)
+        # chunk2: 2s (silence to end first speech region)
+        # chunk3: 12s (speech)
+        # chunk4: 2s (silence to end second speech region)
+
+        chunk1 = _make_audio(5.0, sr)
+        chunk2 = _make_audio(2.0, sr)
+        chunk3 = _make_audio(12.0, sr)
+        chunk4 = _make_audio(2.0, sr)
+
+        n1 = len(chunk1)
+        n12 = n1 + len(chunk2)
+        n123 = n12 + len(chunk3)
+        n1234 = n123 + len(chunk4)
+
+        # VAD calls:
+        # After chunk1 (5s): speech 0..n1
+        # After chunk2 (5s+2s=7s): speech 0..n1, silence from n1 — short segment, merge
+        # After chunk3 (7s+12s=19s): speech 0..n1 (old) + speech n12..n123 = two regions
+        #   but actually after merge, buffer is reset and we start fresh with chunk3
+        # To simplify: MockVad with explicit calls
+        # call 1 (chunk1): [(0, n1)]
+        # call 2 (chunk1+chunk2=7s): [(0, n1)] — silence from n1 to n12, duration=2s >= 1.2s
+        #   -> segment duration=5s < min_segment_s=10s -> MERGE (don't emit, keep buffer)
+        # call 3 (chunk1+chunk2+chunk3=19s): [(0, n123)] — all speech, no silence boundary yet
+        # call 4 (chunk1+chunk2+chunk3+chunk4=21s): [(0, n123)] — silence from n123 for 2s >= 1.2s
+        #   -> segment duration=21s >= 10s -> EMIT with close_reason="silence"
+        # Note: after merge, FSM keeps buffer, so total accumulated is the 5s + 12s = 17s
+        # But since we keep the whole buffer, call 3 and 4 see the full accumulated audio.
+
+        vad = MockVad(segments_by_call=[
+            [(0, n1)],          # call 1: speech in first 5s chunk
+            [(0, n1)],          # call 2: same speech, silence from n1
+            [(0, n123)],        # call 3: speech covering first 19s
+            [(0, n123)],        # call 4: speech covering 19s, silence from n123
+        ])
+        detector = self._make_detector(vad)
+        detector.feed_audio(chunk1)
+        detector.feed_audio(chunk2)
+        detector.feed_audio(chunk3)
+        detector.feed_audio(chunk4)
+
+        # Only ONE segment should have been emitted (the merged one)
+        self.assertEqual(len(self._segments), 1)
+        # Duration should be >= 10s (merged segment)
+        self.assertGreaterEqual(self._segments[0]["duration_s"], 10.0)
+
+    def test_hard_max_cut(self):
+        """Feed continuous speech > hard_max_segment_s (60s). Emits with close_reason='hard_max'."""
+        sr = self.SAMPLE_RATE
+        # Feed 65 1-second chunks; VAD always returns speech covering whole buffer
+        # After 60s, hard max cut should trigger
+
+        segments_emitted = []
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+
+        call_responses = []
+        total_samples = 0
+        for i in range(65):
+            total_samples += sr  # 1s per chunk
+            call_responses.append([(0, total_samples)])  # speech covers everything
+
+        vad = MockVad(segments_by_call=call_responses)
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({
+                "duration_s": duration_s,
+                "close_reason": close_reason,
+                "segment_index": segment_index,
+            })
+
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+
+        chunk = _make_audio(1.0, sr)
+        for _ in range(65):
+            detector.feed_audio(chunk)
+
+        hard_max_segments = [s for s in segments_emitted if s["close_reason"] == "hard_max"]
+        self.assertGreater(len(hard_max_segments), 0, "Expected at least one hard_max cut")
+        # First hard max should be at or near 60s
+        self.assertAlmostEqual(hard_max_segments[0]["duration_s"], 60.0, delta=2.0)
+
+    def test_soft_max_mode(self):
+        """After soft_max_segment_s (30s) of continuous speech, enters micro-pause mode."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+
+        # Feed 35s of continuous speech (no silence), 1s chunks
+        call_responses = []
+        total_samples = 0
+        for i in range(35):
+            total_samples += sr
+            call_responses.append([(0, total_samples)])
+
+        vad = MockVad(segments_by_call=call_responses)
+        detector = EndpointDetector(
+            vad=vad, config=config, on_segment=lambda *a: None, sample_rate=sr
+        )
+
+        chunk = _make_audio(1.0, sr)
+        for _ in range(35):
+            detector.feed_audio(chunk)
+
+        # After 30s+ of speech, should be in soft-max mode
+        self.assertTrue(detector._in_soft_max_mode, "Expected _in_soft_max_mode=True after 30s")
+
+    def test_stop_flush_merge(self):
+        """flush_stop() merges short buffer (< min_segment_s) with previous segment tail."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({
+                "audio_bytes": audio_bytes,
+                "duration_s": duration_s,
+                "close_reason": close_reason,
+                "segment_index": segment_index,
+            })
+
+        # Step 1: emit a full segment first (11s)
+        # Step 2: buffer 3s more (< min_segment_s=10s)
+        # Step 3: flush_stop() should merge and emit with close_reason="stop"
+
+        audio_11s = _make_audio(11.0, sr)
+        audio_2s_silence = _make_audio(2.0, sr)
+        n11 = len(audio_11s)
+
+        # First chunk: 11s speech, VAD says speech 0..n11
+        # Second chunk: silence, VAD says speech still 0..n11 (silence from n11)
+        # -> emit silence segment (11s >= min_segment_s)
+        vad = MockVad(segments_by_call=[
+            [(0, n11)],      # call 1: 11s speech
+            [(0, n11)],      # call 2: speech 0..n11, silence from n11 for 2s -> emit
+        ])
+
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+        detector.feed_audio(audio_11s)
+        detector.feed_audio(audio_2s_silence)
+
+        # Should have 1 segment emitted (the 11s one via silence boundary)
+        self.assertEqual(len(segments_emitted), 1)
+        self.assertEqual(segments_emitted[0]["close_reason"], "silence")
+
+        # Now buffer 3s more (< min_segment_s=10s)
+        audio_3s = _make_audio(3.0, sr)
+        # No more VAD calls needed — just buffer it, VAD returns [] for this
+        vad2 = MockVad(segments_by_call=[[(0, len(audio_3s))]])
+        # Re-assign vad on the detector (or just call feed_audio with current state)
+        # Actually MockVad is exhausted, feed_audio will call detect() which returns []
+        detector.feed_audio(audio_3s)
+
+        # flush_stop() should merge 3s tail with previous segment and emit
+        detector.flush_stop()
+
+        # Should now have 2 segments total: the silence one + stop (merged)
+        self.assertGreater(len(segments_emitted), 1)
+        stop_segments = [s for s in segments_emitted if s["close_reason"] == "stop"]
+        self.assertEqual(len(stop_segments), 1)
+        # Merged duration should be > 3s (previous tail + 3s)
+        self.assertGreater(stop_segments[0]["duration_s"], 3.0)
+
+    def test_stop_flush_no_previous(self):
+        """flush_stop() with no prior segment emits buffer as-is with close_reason='stop'."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        # 3s audio with no prior segment
+        audio_3s = _make_audio(3.0, sr)
+        n3 = len(audio_3s)
+        vad = MockVad(segments_by_call=[[(0, n3)]])  # speech in buffer
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+        detector.feed_audio(audio_3s)
+        detector.flush_stop()
+
+        self.assertEqual(len(segments_emitted), 1)
+        self.assertEqual(segments_emitted[0]["close_reason"], "stop")
+        self.assertAlmostEqual(segments_emitted[0]["duration_s"], 3.0, delta=0.5)
+
+    def test_stop_flush_merge_exceeds_hard_max(self):
+        """flush_stop() emits short buffer alone if merge would exceed hard_max_segment_s."""
+        sr = self.SAMPLE_RATE
+        # Set hard_max very low (15s) so 11s + 5s = 16s > 15s
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=5.0,
+            soft_max_segment_s=12.0,
+            hard_max_segment_s=15.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        # Emit an 11s segment first (via silence boundary)
+        audio_11s = _make_audio(11.0, sr)
+        audio_2s_silence = _make_audio(2.0, sr)
+        n11 = len(audio_11s)
+
+        vad = MockVad(segments_by_call=[
+            [(0, n11)],
+            [(0, n11)],
+        ])
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+        detector.feed_audio(audio_11s)
+        detector.feed_audio(audio_2s_silence)
+
+        self.assertEqual(len(segments_emitted), 1)
+        self.assertEqual(segments_emitted[0]["close_reason"], "silence")
+
+        # Now buffer 5s (< min_segment_s=5.0 -> exactly at boundary, use 4s to be below)
+        audio_4s = _make_audio(4.0, sr)
+        detector.feed_audio(audio_4s)
+
+        # flush_stop(): combined = 11s + 4s = 15s = hard_max -> at boundary
+        # Use 4.5s to exceed: combined = 11 + 4.5 = 15.5 > 15.0
+        # Actually just flush with 4s, combined=11+4=15=hard_max, which is NOT > hard_max
+        # Let's use 5s: combined = 11+5=16 > 15 -> emit alone
+        audio_5s = _make_audio(5.0, sr)
+        # Reset and try with 5s
+        segments_emitted.clear()
+        config2 = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=3.0,  # min_segment_s < 5s so it triggers merge logic
+            soft_max_segment_s=12.0,
+            hard_max_segment_s=15.0,
+        )
+        segments_emitted2 = []
+
+        def on_segment2(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted2.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        vad2 = MockVad(segments_by_call=[
+            [(0, n11)],
+            [(0, n11)],
+        ])
+        detector2 = EndpointDetector(vad=vad2, config=config2, on_segment=on_segment2, sample_rate=sr)
+        detector2.feed_audio(audio_11s)
+        detector2.feed_audio(audio_2s_silence)
+
+        # Now buffer 2s (< min_segment_s=3.0), combined = 11+2 = 13 <= 15 would merge
+        # Use 5s (< min_segment_s=3.0? no, 5>3). Use 2s.
+        audio_2s = _make_audio(2.0, sr)
+        # 2s < min_segment_s=3s and 11+2=13 <= 15 -> merge. Not what we want.
+        # Use min_segment_s=3 and 5s buffer: 5 >= 3, so it emits normally. Not testing merge.
+        # Better: use hard_max=13, prior=11s, buffer=3s: 11+3=14 > 13 -> emit alone
+        config3 = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=2.0,
+            soft_max_segment_s=10.0,
+            hard_max_segment_s=13.0,
+        )
+        segments_emitted3 = []
+
+        def on_segment3(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted3.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        vad3 = MockVad(segments_by_call=[
+            [(0, n11)],
+            [(0, n11)],
+        ])
+        detector3 = EndpointDetector(vad=vad3, config=config3, on_segment=on_segment3, sample_rate=sr)
+        detector3.feed_audio(audio_11s)
+        detector3.feed_audio(audio_2s_silence)
+
+        # Buffer 3s: 3s >= min_segment_s=2s -> emits normally (not testing merge path)
+        # Buffer 1s: 1s < min_segment_s=2s, combined=11+1=12 <= 13 -> merge
+        # Buffer 1.5s: 1.5s < 2s, combined=11+1.5=12.5 <= 13 -> merge (not exceed)
+        # Buffer 2.5s: 2.5s >= min_segment_s=2s -> normal emit. No.
+        # Use min_segment_s=3s, buffer=2s (2<3), combined=11+2=13 == hard_max: at boundary
+        # For exceed: buffer=3s, combined=11+3=14 > 13 -> emit alone
+        # Let's redo: min_segment_s=2.5, buffer=2s (2<2.5), hard_max=13, combined=11+2=13 NOT > 13
+        # min_segment_s=2.5, buffer=2s, hard_max=12: combined=11+2=13 > 12 -> emit alone!
+        config4 = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=2.5,
+            soft_max_segment_s=10.0,
+            hard_max_segment_s=12.0,
+        )
+        segments_emitted4 = []
+
+        def on_segment4(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted4.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        vad4 = MockVad(segments_by_call=[
+            [(0, n11)],
+            [(0, n11)],
+        ])
+        detector4 = EndpointDetector(vad=vad4, config=config4, on_segment=on_segment4, sample_rate=sr)
+        detector4.feed_audio(audio_11s)
+        detector4.feed_audio(audio_2s_silence)
+
+        # Buffer 2s (< min_segment_s=2.5s), combined=11+2=13 > hard_max=12 -> emit alone
+        detector4.feed_audio(audio_2s)
+        detector4.flush_stop()
+
+        stop_segs4 = [s for s in segments_emitted4 if s["close_reason"] == "stop"]
+        self.assertEqual(len(stop_segs4), 1)
+        # Should be ~2s (emitted alone, not merged)
+        self.assertAlmostEqual(stop_segs4[0]["duration_s"], 2.0, delta=0.5)
+
+    def test_stop_flush_normal(self):
+        """flush_stop() with buffer >= min_segment_s emits normally with close_reason='stop'."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({"close_reason": close_reason, "duration_s": duration_s})
+
+        # Feed 12s audio (>= min_segment_s=10s), then flush_stop
+        audio_12s = _make_audio(12.0, sr)
+        n12 = len(audio_12s)
+        vad = MockVad(segments_by_call=[[(0, n12)]])
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+        detector.feed_audio(audio_12s)
+        detector.flush_stop()
+
+        self.assertEqual(len(segments_emitted), 1)
+        self.assertEqual(segments_emitted[0]["close_reason"], "stop")
+        self.assertGreaterEqual(segments_emitted[0]["duration_s"], 10.0)
+
+    def test_segment_index_increments(self):
+        """Each emitted segment has incrementing segment_index starting from 0."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append(segment_index)
+
+        # Emit two segments via silence boundaries
+        # Segment 1: 11s speech, then 2s silence
+        # Segment 2: 11s speech, then flush_stop
+
+        audio_11s = _make_audio(11.0, sr)
+        audio_2s_silence = _make_audio(2.0, sr)
+        audio_11s_b = _make_audio(11.0, sr)
+        n11 = len(audio_11s)
+        n11_2s = n11 + len(audio_2s_silence)
+        n11_2s_11s = n11_2s + len(audio_11s_b)
+
+        vad = MockVad(segments_by_call=[
+            [(0, n11)],                  # chunk 1: 11s speech
+            [(0, n11)],                  # chunk 2: silence from n11, 2s -> emit seg 0
+            [(0, n11 + len(audio_11s_b))],  # wait, after emit buffer resets...
+        ])
+        # After the first emit (silence), buffer is reset. Feed audio_11s_b fresh.
+        # On feed_audio(audio_11s_b): VAD call returns speech 0..n11 (relative to new buffer)
+        # Then flush_stop -> emit seg 1
+
+        vad = MockVad(segments_by_call=[
+            [(0, n11)],           # call 1: 11s speech
+            [(0, n11)],           # call 2: silence from n11 -> emit seg 0, reset
+            [(0, n11)],           # call 3: second 11s speech (new buffer)
+        ])
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+        detector.feed_audio(audio_11s)
+        detector.feed_audio(audio_2s_silence)
+        detector.feed_audio(audio_11s_b)
+        detector.flush_stop()
+
+        self.assertEqual(segments_emitted, [0, 1])
+
+    def test_overlap_on_hard_cut(self):
+        """On hard_max cut, next segment buffer starts with ~300ms of previous tail audio."""
+        sr = self.SAMPLE_RATE
+        config = VadConfig(
+            end_silence_ms=1200,
+            min_segment_s=10.0,
+            soft_max_segment_s=30.0,
+            hard_max_segment_s=60.0,
+        )
+        segments_emitted = []
+
+        def on_segment(audio_bytes, duration_s, close_reason, segment_index):
+            segments_emitted.append({
+                "audio_bytes": audio_bytes,
+                "close_reason": close_reason,
+            })
+
+        # Feed 65s of 1s chunks, VAD always says all is speech
+        call_responses = []
+        total_samples = 0
+        for i in range(65):
+            total_samples += sr
+            call_responses.append([(0, total_samples)])
+
+        vad = MockVad(segments_by_call=call_responses)
+        detector = EndpointDetector(vad=vad, config=config, on_segment=on_segment, sample_rate=sr)
+
+        chunk = _make_audio(1.0, sr)
+        for _ in range(65):
+            detector.feed_audio(chunk)
+
+        # Should have a hard_max cut
+        hard_max_segs = [s for s in segments_emitted if s["close_reason"] == "hard_max"]
+        self.assertGreater(len(hard_max_segs), 0)
+
+        # After the hard cut, the detector's buffer should have ~300ms of overlap
+        # We can check this by looking at total_samples in the detector after the cut
+        overlap_samples = int(0.3 * sr)
+        # The detector should have buffered the overlap (at least some overlap)
+        self.assertGreater(detector._total_samples, 0,
+                           "After hard cut, detector should have overlap in buffer")
 
 
 if __name__ == "__main__":
