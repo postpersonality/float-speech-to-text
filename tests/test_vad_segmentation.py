@@ -1107,33 +1107,25 @@ class TestSpeechServiceStreaming(unittest.TestCase):
 
     def _make_config(self):
         """Create an AppConfig-like object for SpeechService."""
-        import fstt as _fstt_module
-        # AppConfig is a class with class-level attributes referencing config classes.
-        # We need a real AppConfig instance (or similar) to pass to SpeechService.
         from fstt import AppConfig
         return AppConfig()
 
     def test_legacy_path_unchanged_when_flag_off(self):
         """With FSTT_STREAMING_ENABLED=false, start() does NOT create _endpoint_detector."""
-        with patch.dict(os.environ, {"FSTT_STREAMING_ENABLED": "false"}):
-            # Need to reload AppSettings to pick up new env var
-            with patch("fstt._silero_model_available", return_value=False):
+        with patch("fstt._silero_model_available", return_value=False):
+            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", False):
                 config = self._make_config()
-                # Reload settings to get fresh value
-                with patch.object(type(config.settings), "STREAMING_ENABLED",
-                                  new_callable=lambda: property(lambda self: False),
-                                  create=True):
-                    service = SpeechService(config)
-                    service.start()
-                    # Legacy path: no _endpoint_detector attribute or it's None
-                    detector = getattr(service, "_endpoint_detector", None)
-                    self.assertIsNone(detector,
-                                     "Legacy path should not create _endpoint_detector")
+                service = SpeechService(config)
+                service.start()
+                # Legacy path: _endpoint_detector should be None after start()
+                detector = getattr(service, "_endpoint_detector", None)
+                self.assertIsNone(detector,
+                                 "Legacy path should not create _endpoint_detector")
 
     def test_streaming_creates_detector_when_flag_on(self):
         """With FSTT_STREAMING_ENABLED=true, start() creates self._endpoint_detector."""
         with patch("fstt._silero_model_available", return_value=False):
-            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
@@ -1146,7 +1138,7 @@ class TestSpeechServiceStreaming(unittest.TestCase):
     def test_audio_fed_to_detector(self):
         """With streaming enabled, audio chunks from recording callback reach detector.feed_audio()."""
         with patch("fstt._silero_model_available", return_value=False):
-            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
@@ -1154,12 +1146,10 @@ class TestSpeechServiceStreaming(unittest.TestCase):
                 mock_detector = MagicMock(spec=EndpointDetector)
                 service._endpoint_detector = mock_detector
 
-                # Simulate what the sounddevice callback does
-                import numpy as np
+                # Simulate what the sounddevice callback does:
+                # record a chunk and feed it to the detector
                 chunk = np.zeros((512, 1), dtype=np.float32)
-                # Manually invoke what the callback does
                 if service.is_recording:
-                    import threading
                     with service._stream_lock:
                         service.recording.append(chunk.copy())
                     detector = service._endpoint_detector
@@ -1174,7 +1164,7 @@ class TestSpeechServiceStreaming(unittest.TestCase):
     def test_stop_calls_flush(self):
         """With streaming enabled, stop_and_recognize() calls detector.flush_stop()."""
         with patch("fstt._silero_model_available", return_value=False):
-            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
@@ -1190,10 +1180,8 @@ class TestSpeechServiceStreaming(unittest.TestCase):
 
     def test_segments_collected_on_stop(self):
         """After stop, accumulated SegmentReady segments are recognized and concatenated."""
-        import numpy as np
-
         with patch("fstt._silero_model_available", return_value=False):
-            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()

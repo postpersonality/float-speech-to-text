@@ -1741,6 +1741,58 @@ def create_vad_backend(vad_config: VadConfig) -> VadProtocol:
         return EnergyVadBackend(vad_config)
 
 
+class ResilientVadBackend:
+    """
+    Wraps a primary VAD (Silero) with runtime failure recovery.
+
+    Startup behavior (per CONTEXT.md "Fallback trigger" locked decision):
+    - If primary_available=True: construct SileroVadBackend directly (NO try/except).
+      Load errors propagate as visible failures — they are NOT fallback triggers.
+    - If primary_available=False (model file absent): use EnergyVadBackend.
+
+    Runtime behavior (detect() failures):
+    - On detect() failure: retry Silero reinit. If retry fails: fall back to
+      energy VAD for that single chunk. Next chunk tries Silero again.
+    """
+
+    def __init__(self, vad_config: VadConfig, primary_available: bool):
+        self._config = vad_config
+        self._primary_available = primary_available
+        self._primary: Optional[SileroVadBackend] = None
+        self._fallback: Optional[EnergyVadBackend] = None
+
+        if primary_available:
+            # NO try/except here — per CONTEXT.md locked decision:
+            # "Other Silero errors (load failure, timeout) are NOT fallback
+            # triggers at startup." If the model file is present but loading
+            # fails, the user must see the error.
+            self._primary = SileroVadBackend(vad_config)
+            log("Silero VAD model loaded")
+        else:
+            self._fallback = EnergyVadBackend(vad_config)
+            log("Silero VAD unavailable (model not found), using energy VAD")
+
+    def detect(self, audio_int16: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
+        if self._primary is not None:
+            try:
+                return self._primary.detect(audio_int16, sample_rate)
+            except Exception as e:
+                log(f"Silero VAD inference failed: {e}, retrying with fresh model...")
+                # Retry: reinit Silero
+                try:
+                    self._primary = SileroVadBackend(self._config)
+                    return self._primary.detect(audio_int16, sample_rate)
+                except Exception as e2:
+                    log(f"Silero VAD retry failed: {e2}, falling back to energy for this chunk")
+                    if self._fallback is None:
+                        self._fallback = EnergyVadBackend(self._config)
+                    return self._fallback.detect(audio_int16, sample_rate)
+        # Primary not available, use fallback
+        if self._fallback is None:
+            self._fallback = EnergyVadBackend(self._config)
+        return self._fallback.detect(audio_int16, sample_rate)
+
+
 # ============================================================================
 # ENDPOINT DETECTOR (FSM SEGMENTATION)
 # ============================================================================
@@ -2345,6 +2397,27 @@ class SpeechService:
         self.whisper_pipeline = None
         self._stream_lock = threading.Lock()
 
+        # Streaming VAD state (only active when STREAMING_ENABLED)
+        self._endpoint_detector: Optional[EndpointDetector] = None
+        self._vad_backend: Optional[ResilientVadBackend] = None
+        self._segments: list[SegmentReady] = []
+        self._vad_config: Optional[VadConfig] = None
+
+        if self.config.settings.STREAMING_ENABLED:
+            self._vad_config = VadConfig(
+                end_silence_ms=self.config.settings.VAD_END_SILENCE_MS,
+                min_segment_s=self.config.settings.VAD_MIN_SEGMENT_S,
+                soft_max_segment_s=self.config.settings.VAD_SOFT_MAX_SEGMENT_S,
+                hard_max_segment_s=self.config.settings.VAD_HARD_MAX_SEGMENT_S,
+                start_threshold=self.config.settings.VAD_START_THRESHOLD,
+                neg_threshold=self.config.settings.VAD_NEG_THRESHOLD,
+                speech_pad_ms=self.config.settings.VAD_SPEECH_PAD_MS,
+                energy_rms_threshold=self.config.settings.VAD_ENERGY_RMS_THRESHOLD,
+            )
+            self._vad_backend = ResilientVadBackend(
+                self._vad_config, _silero_model_available()
+            )
+
         # Запускаем поток сразу при инициализации
         self._init_stream()
 
@@ -2360,6 +2433,13 @@ class SpeechService:
             if self.is_recording:
                 with self._stream_lock:
                     self.recording.append(indata.copy())
+                # Feed to EndpointDetector outside lock to avoid holding it during VAD inference
+                detector = self._endpoint_detector
+                if detector is not None:
+                    try:
+                        detector.feed_audio(indata.copy().flatten())
+                    except Exception as e:
+                        log(f"EndpointDetector feed error: {e}")
 
         # Создаём и запускаем поток
         self.stream = sd.InputStream(
@@ -2388,6 +2468,16 @@ class SpeechService:
             # Только теперь включаем запись - буфер чист
             self.is_recording = True
 
+        if self.config.settings.STREAMING_ENABLED:
+            self._segments = []
+            self._endpoint_detector = EndpointDetector(
+                vad=self._vad_backend,
+                config=self._vad_config,
+                on_segment=self._on_segment_ready,
+                sample_rate=self.config.audio.SAMPLE_RATE,
+            )
+            log("Streaming session started with EndpointDetector")
+
         log("✅ Запись началась (поток уже был готов)")
         return True
 
@@ -2411,26 +2501,66 @@ class SpeechService:
 
         log("⏹️  Запись остановлена")
 
-        # НЕ закрываем поток! Он работает постоянно
-        # Атомарно останавливаем запись и копируем буфер
-        with self._stream_lock:
-            self.is_recording = False
-            recording_copy = self.recording.copy()
+        if not self.config.settings.STREAMING_ENABLED:
+            # Legacy path: unchanged
+            with self._stream_lock:
+                self.is_recording = False
+                recording_copy = self.recording.copy()
 
-        if not recording_copy:
-            log("❌ Ничего не записано")
-            return None
+            if not recording_copy:
+                log("❌ Ничего не записано")
+                return None
 
-        # Объединяем все буферы
-        audio_data = np.concatenate(recording_copy, axis=0)
-        duration = len(audio_data) / self.config.audio.SAMPLE_RATE
-        log(f"✅ Записано {len(audio_data)} сэмплов ({duration:.2f} сек)")
+            # Объединяем все буферы
+            audio_data = np.concatenate(recording_copy, axis=0)
+            duration = len(audio_data) / self.config.audio.SAMPLE_RATE
+            log(f"✅ Записано {len(audio_data)} сэмплов ({duration:.2f} сек)")
 
-        # Сохраняем в WAV файл
-        self._save_wav(audio_data)
+            # Сохраняем в WAV файл
+            self._save_wav(audio_data)
 
-        # Распознаём речь
-        return self._recognize(use_alt_model=use_alt_model)
+            # Распознаём речь
+            return self._recognize(use_alt_model=use_alt_model)
+        else:
+            # Streaming path: flush EndpointDetector, then recognize all segments
+            with self._stream_lock:
+                self.is_recording = False
+
+            if self._endpoint_detector is not None:
+                self._endpoint_detector.flush_stop()
+                self._endpoint_detector = None
+
+            if not self._segments:
+                log("❌ Нет сегментов для распознавания")
+                return None
+
+            log(f"Streaming: {len(self._segments)} segment(s) ready for recognition")
+
+            # For Phase 1: recognize all segments sequentially on Stop
+            # Phase 2 will add parallel recognition
+            results = []
+            for seg in self._segments:
+                audio_int16 = np.frombuffer(seg.audio_data, dtype=np.int16)
+                self._save_wav(audio_int16)
+                text = self._recognize(use_alt_model=use_alt_model)
+                if text:
+                    results.append(text)
+                log(f"Segment {seg.segment_index}: {text}")
+
+            self._segments = []
+            return " ".join(results) if results else None
+
+    def _on_segment_ready(self, audio_data: bytes, duration_s: float,
+                          close_reason: str, segment_index: int) -> None:
+        """Callback from EndpointDetector when a segment boundary is detected."""
+        segment = SegmentReady(
+            audio_data=audio_data,
+            duration_s=duration_s,
+            close_reason=close_reason,
+            segment_index=segment_index,
+        )
+        self._segments.append(segment)
+        log(f"Segment {segment_index} ready: {duration_s:.1f}s ({close_reason})")
 
     def _save_wav(self, audio_data):
         """Сохраняет аудио данные в WAV файл"""
