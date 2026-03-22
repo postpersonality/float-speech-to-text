@@ -6,7 +6,7 @@
 
 ## Phases
 
-- [ ] **Phase 1: VAD Backends and Segmentation** - VAD-based audio segmentation with min/max duration enforcement, feature-flagged and independently testable
+- [x] **Phase 1: VAD Backends and Segmentation** - VAD-based audio segmentation with min/max duration enforcement, feature-flagged and independently testable (completed 2026-03-22)
 - [ ] **Phase 2: Streaming Session and Transcript Assembly** - Full streaming pipeline: parallel recognition, transcript assembly with dedup, intermediate results file
 - [ ] **Phase 3: Multi-Model Support** - Add T-one and gigaam-ctc-with-lm as selectable ASR backends via env config
 - [ ] **Phase 4: Per-Model Replacement Dictionaries** - Per-model text correction config files applied after ASR
@@ -25,7 +25,7 @@
   3. No single segment passed to ASR exceeds 30 seconds, even when the speaker continues without pause.
   4. Segments shorter than ~10 seconds are merged into the next segment rather than dispatched independently.
   5. If Silero VAD is unavailable (no network on first use), the app falls back to energy VAD and logs the reason — no crash or startup failure.
-**Plans:** 2/3 plans executed
+**Plans:** 3/3 plans complete
 
 Plans:
 - [ ] 01-01-PLAN.md — VadProtocol, VAD backends (Silero + Energy), AppSettings, SegmentReady action, test scaffold
@@ -87,7 +87,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. VAD Backends and Segmentation | 2/3 | In Progress|  |
+| 1. VAD Backends and Segmentation | 3/3 | Complete   | 2026-03-22 |
 | 2. Streaming Session and Transcript Assembly | 0/? | Not started | - |
 | 3. Multi-Model Support | 0/? | Not started | - |
 | 4. Per-Model Replacement Dictionaries | 0/? | Not started | - |
