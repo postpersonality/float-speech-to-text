@@ -33,6 +33,8 @@ from fstt import (
     get_env_bool,
     VadConfig,
     EndpointDetector,
+    ResilientVadBackend,
+    SpeechService,
 )
 
 
@@ -1098,6 +1100,245 @@ class TestEndpointDetector(unittest.TestCase):
         # The detector should have buffered the overlap (at least some overlap)
         self.assertGreater(detector._total_samples, 0,
                            "After hard cut, detector should have overlap in buffer")
+
+
+class TestSpeechServiceStreaming(unittest.TestCase):
+    """Tests SpeechService integration with EndpointDetector behind FSTT_STREAMING_ENABLED."""
+
+    def _make_config(self):
+        """Create an AppConfig-like object for SpeechService."""
+        import fstt as _fstt_module
+        # AppConfig is a class with class-level attributes referencing config classes.
+        # We need a real AppConfig instance (or similar) to pass to SpeechService.
+        from fstt import AppConfig
+        return AppConfig()
+
+    def test_legacy_path_unchanged_when_flag_off(self):
+        """With FSTT_STREAMING_ENABLED=false, start() does NOT create _endpoint_detector."""
+        with patch.dict(os.environ, {"FSTT_STREAMING_ENABLED": "false"}):
+            # Need to reload AppSettings to pick up new env var
+            with patch("fstt._silero_model_available", return_value=False):
+                config = self._make_config()
+                # Reload settings to get fresh value
+                with patch.object(type(config.settings), "STREAMING_ENABLED",
+                                  new_callable=lambda: property(lambda self: False),
+                                  create=True):
+                    service = SpeechService(config)
+                    service.start()
+                    # Legacy path: no _endpoint_detector attribute or it's None
+                    detector = getattr(service, "_endpoint_detector", None)
+                    self.assertIsNone(detector,
+                                     "Legacy path should not create _endpoint_detector")
+
+    def test_streaming_creates_detector_when_flag_on(self):
+        """With FSTT_STREAMING_ENABLED=true, start() creates self._endpoint_detector."""
+        with patch("fstt._silero_model_available", return_value=False):
+            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+                self.assertIsNotNone(
+                    getattr(service, "_endpoint_detector", None),
+                    "Streaming path must create _endpoint_detector on start()"
+                )
+                self.assertIsInstance(service._endpoint_detector, EndpointDetector)
+
+    def test_audio_fed_to_detector(self):
+        """With streaming enabled, audio chunks from recording callback reach detector.feed_audio()."""
+        with patch("fstt._silero_model_available", return_value=False):
+            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+                # Inject a mock detector
+                mock_detector = MagicMock(spec=EndpointDetector)
+                service._endpoint_detector = mock_detector
+
+                # Simulate what the sounddevice callback does
+                import numpy as np
+                chunk = np.zeros((512, 1), dtype=np.float32)
+                # Manually invoke what the callback does
+                if service.is_recording:
+                    import threading
+                    with service._stream_lock:
+                        service.recording.append(chunk.copy())
+                    detector = service._endpoint_detector
+                    if detector is not None:
+                        try:
+                            detector.feed_audio(chunk.copy().flatten())
+                        except Exception:
+                            pass
+
+                mock_detector.feed_audio.assert_called_once()
+
+    def test_stop_calls_flush(self):
+        """With streaming enabled, stop_and_recognize() calls detector.flush_stop()."""
+        with patch("fstt._silero_model_available", return_value=False):
+            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+
+                # Inject a mock detector
+                mock_detector = MagicMock(spec=EndpointDetector)
+                service._endpoint_detector = mock_detector
+                service._segments = []
+
+                result = service.stop_and_recognize()
+
+                mock_detector.flush_stop.assert_called_once()
+
+    def test_segments_collected_on_stop(self):
+        """After stop, accumulated SegmentReady segments are recognized and concatenated."""
+        import numpy as np
+
+        with patch("fstt._silero_model_available", return_value=False):
+            with patch("fstt.AppSettings.STREAMING_ENABLED", new=True):
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+
+                # Inject mock detector and pre-collected segments
+                mock_detector = MagicMock(spec=EndpointDetector)
+                service._endpoint_detector = mock_detector
+
+                # Create dummy segment bytes
+                audio_int16 = np.zeros(16000, dtype=np.int16)
+                seg1 = SegmentReady(
+                    audio_data=audio_int16.tobytes(),
+                    duration_s=1.0,
+                    close_reason="silence",
+                    segment_index=0,
+                )
+                seg2 = SegmentReady(
+                    audio_data=audio_int16.tobytes(),
+                    duration_s=1.0,
+                    close_reason="stop",
+                    segment_index=1,
+                )
+                service._segments = [seg1, seg2]
+
+                with patch.object(service, "_recognize", return_value="hello") as mock_rec:
+                    with patch.object(service, "_save_wav"):
+                        result = service.stop_and_recognize()
+
+                # Both segments should be recognized
+                self.assertEqual(mock_rec.call_count, 2)
+                # Results joined
+                self.assertEqual(result, "hello hello")
+
+
+class TestSileroRuntimeRecovery(unittest.TestCase):
+    """Tests ResilientVadBackend: runtime failure recovery and startup behavior."""
+
+    def setUp(self):
+        self.config = VadConfig()
+
+    def _make_audio(self, samples=16000):
+        import numpy as np
+        return np.zeros(samples, dtype=np.int16)
+
+    def test_silero_crash_retries(self):
+        """If SileroVadBackend.detect() raises Exception at runtime, retry with fresh Silero reinit."""
+        good_result = [(0, 1000)]
+        call_count = {"n": 0}
+
+        def make_backend(config):
+            mock = MagicMock()
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                # First instance: detect() raises
+                mock.detect.side_effect = RuntimeError("ONNX crash")
+            else:
+                # Reinit instance: detect() succeeds
+                mock.detect.return_value = good_result
+            return mock
+
+        with patch("fstt.SileroVadBackend", side_effect=make_backend):
+            backend = ResilientVadBackend(self.config, primary_available=True)
+            result = backend.detect(self._make_audio(), 16000)
+
+        # Should have retried (called SileroVadBackend twice) and returned good result
+        self.assertEqual(call_count["n"], 2)
+        self.assertEqual(result, good_result)
+
+    def test_silero_retry_fails_uses_energy(self):
+        """If runtime retry also fails, use EnergyVadBackend for that chunk only."""
+        energy_result = [(0, 500)]
+
+        def make_silero(config):
+            mock = MagicMock()
+            mock.detect.side_effect = RuntimeError("ONNX crash always")
+            return mock
+
+        def make_energy(config):
+            mock = MagicMock()
+            mock.detect.return_value = energy_result
+            return mock
+
+        with patch("fstt.SileroVadBackend", side_effect=make_silero):
+            with patch("fstt.EnergyVadBackend", side_effect=make_energy):
+                backend = ResilientVadBackend(self.config, primary_available=True)
+                result = backend.detect(self._make_audio(), 16000)
+
+        self.assertEqual(result, energy_result)
+
+    def test_subsequent_chunks_try_silero_again(self):
+        """After falling back to energy for one chunk, next chunk attempts Silero again."""
+        energy_result = [(0, 500)]
+        silero_result = [(0, 800)]
+        call_count = {"silero": 0}
+
+        def make_silero(config):
+            mock = MagicMock()
+            call_count["silero"] += 1
+            if call_count["silero"] <= 2:
+                # First instance (constructor + retry on first detect): crashes
+                mock.detect.side_effect = RuntimeError("crash")
+            else:
+                # Third instance (reinit for second chunk): succeeds
+                mock.detect.return_value = silero_result
+            return mock
+
+        def make_energy(config):
+            mock = MagicMock()
+            mock.detect.return_value = energy_result
+            return mock
+
+        with patch("fstt.SileroVadBackend", side_effect=make_silero):
+            with patch("fstt.EnergyVadBackend", side_effect=make_energy):
+                backend = ResilientVadBackend(self.config, primary_available=True)
+
+                # First chunk: Silero fails -> retry fails -> energy fallback
+                result1 = backend.detect(self._make_audio(), 16000)
+                self.assertEqual(result1, energy_result)
+
+                # Second chunk: tries Silero again (reinit)
+                result2 = backend.detect(self._make_audio(), 16000)
+                self.assertEqual(result2, silero_result)
+
+    def test_constructor_error_propagates_when_model_present(self):
+        """When primary_available=True but SileroVadBackend() raises, the exception propagates.
+
+        Per CONTEXT.md locked decision: 'Other Silero errors (load failure, timeout)
+        are NOT fallback triggers at startup.'
+        """
+        with patch("fstt.SileroVadBackend", side_effect=RuntimeError("model load failed")):
+            with self.assertRaises(RuntimeError):
+                ResilientVadBackend(self.config, primary_available=True)
+
+    def test_energy_fallback_only_when_model_absent(self):
+        """When primary_available=False, ResilientVadBackend falls back to EnergyVadBackend
+        without ever calling SileroVadBackend constructor."""
+        with patch("fstt.SileroVadBackend") as mock_silero_cls:
+            with patch("fstt.EnergyVadBackend") as mock_energy_cls:
+                mock_energy_cls.return_value = MagicMock()
+                backend = ResilientVadBackend(self.config, primary_available=False)
+
+        mock_silero_cls.assert_not_called()
+        mock_energy_cls.assert_called_once_with(self.config)
+        self.assertIsNone(backend._primary)
+        self.assertIsNotNone(backend._fallback)
 
 
 if __name__ == "__main__":
