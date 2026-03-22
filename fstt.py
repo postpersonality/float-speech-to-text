@@ -1742,6 +1742,198 @@ def create_vad_backend(vad_config: VadConfig) -> VadProtocol:
 
 
 # ============================================================================
+# ENDPOINT DETECTOR (FSM SEGMENTATION)
+# ============================================================================
+
+
+class _DetectorState(Enum):
+    WAITING_FOR_SPEECH = "waiting_for_speech"
+    IN_SPEECH = "in_speech"
+    TRAILING_SILENCE = "trailing_silence"
+
+
+class EndpointDetector:
+    """
+    FSM-based audio endpoint detector. Consumes audio chunks, detects speech
+    segments via VadProtocol, enforces min/max duration constraints.
+
+    States: WAITING_FOR_SPEECH -> IN_SPEECH -> TRAILING_SILENCE -> ...
+
+    The detector accumulates audio chunks in a buffer and calls
+    self._vad.detect() on the full buffer after each feed_audio() call.
+    VAD results (start_sample, end_sample) pairs are used to drive FSM
+    transitions and determine when to emit segment-ready callbacks.
+    """
+
+    # Silence threshold in ms when in soft-max micro-pause mode.
+    # Lowered from default end_silence_ms to aggressively find short pauses.
+    _SOFT_MAX_SILENCE_MS = 650
+
+    def __init__(
+        self,
+        vad: VadProtocol,
+        config: VadConfig,
+        on_segment: Callable,  # (bytes, float, str, int) -> None
+        sample_rate: int = 16000,
+    ):
+        self._vad = vad
+        self._config = config
+        self._on_segment = on_segment
+        self._sample_rate = sample_rate
+
+        self._state = _DetectorState.WAITING_FOR_SPEECH
+        self._audio_buffer: list[np.ndarray] = []  # accumulated int16 chunks
+        self._total_samples: int = 0               # total samples in current segment buffer
+        self._segment_index: int = 0
+        self._silence_start_sample: int = 0
+        self._in_soft_max_mode: bool = False
+        self._prev_segment_tail: Optional[np.ndarray] = None  # for stop-flush merge
+        self._prev_segment_duration_s: float = 0.0
+
+    @property
+    def state(self) -> _DetectorState:
+        return self._state
+
+    def feed_audio(self, chunk_int16: np.ndarray) -> None:
+        """Consume an audio chunk, run VAD on accumulated buffer, drive FSM."""
+        self._audio_buffer.append(chunk_int16)
+        self._total_samples += len(chunk_int16)
+
+        accumulated_s = self._total_samples / self._sample_rate
+
+        # Check hard max unconditionally — emit and continue
+        if accumulated_s >= self._config.hard_max_segment_s:
+            self._emit_segment("hard_max", keep_overlap=True)
+            return
+
+        # Run VAD on the full accumulated buffer
+        full_audio = np.concatenate(self._audio_buffer)
+        segments = self._vad.detect(full_audio, self._sample_rate)
+
+        if self._state == _DetectorState.WAITING_FOR_SPEECH:
+            if segments:
+                self._state = _DetectorState.IN_SPEECH
+
+        elif self._state == _DetectorState.IN_SPEECH:
+            if segments:
+                last_end = segments[-1][1]
+                # If last segment ends before buffer end, there is trailing silence
+                if last_end < self._total_samples:
+                    self._silence_start_sample = last_end
+                    self._state = _DetectorState.TRAILING_SILENCE
+                    self._check_trailing_silence()
+                else:
+                    # Speech continues to end of buffer — check soft_max
+                    if (accumulated_s >= self._config.soft_max_segment_s
+                            and not self._in_soft_max_mode):
+                        self._in_soft_max_mode = True
+                        log("EndpointDetector: soft_max reached, entering micro-pause mode")
+            else:
+                # No segments at all — treat as silence from the start
+                self._silence_start_sample = 0
+                self._state = _DetectorState.TRAILING_SILENCE
+                self._check_trailing_silence()
+
+        elif self._state == _DetectorState.TRAILING_SILENCE:
+            if segments:
+                last_end = segments[-1][1]
+                if last_end >= self._total_samples:
+                    # Speech detected again up to end of buffer
+                    self._state = _DetectorState.IN_SPEECH
+                    # Re-check soft max now that we're back in speech
+                    if (accumulated_s >= self._config.soft_max_segment_s
+                            and not self._in_soft_max_mode):
+                        self._in_soft_max_mode = True
+                        log("EndpointDetector: soft_max reached, entering micro-pause mode")
+                else:
+                    # Still trailing silence at end
+                    self._silence_start_sample = last_end
+                    self._check_trailing_silence()
+            else:
+                # No segments — silence covers everything
+                self._silence_start_sample = 0
+                self._check_trailing_silence()
+
+    def _check_trailing_silence(self) -> None:
+        """Check if silence duration exceeds threshold and emit or merge accordingly."""
+        silence_samples = self._total_samples - self._silence_start_sample
+        silence_ms = silence_samples / self._sample_rate * 1000.0
+
+        effective_threshold_ms = (
+            self._SOFT_MAX_SILENCE_MS if self._in_soft_max_mode
+            else self._config.end_silence_ms
+        )
+
+        if silence_ms >= effective_threshold_ms:
+            segment_duration_s = self._total_samples / self._sample_rate
+            if segment_duration_s >= self._config.min_segment_s:
+                reason = "soft_max" if self._in_soft_max_mode else "silence"
+                self._emit_segment(reason, keep_overlap=False)
+            else:
+                # Segment too short — merge into next (keep buffer, reset state)
+                self._state = _DetectorState.WAITING_FOR_SPEECH
+                self._in_soft_max_mode = False
+
+    def _emit_segment(self, close_reason: str, keep_overlap: bool = False) -> None:
+        """Concatenate buffer, emit callback, reset state. Optionally keep overlap tail."""
+        if not self._audio_buffer:
+            return
+
+        audio = np.concatenate(self._audio_buffer)
+        duration_s = len(audio) / self._sample_rate
+
+        # Store tail for stop-flush merge
+        overlap_samples = int(0.3 * self._sample_rate)
+        self._prev_segment_tail = audio[-overlap_samples:] if len(audio) >= overlap_samples else audio.copy()
+        self._prev_segment_duration_s = duration_s
+
+        # Invoke callback
+        self._on_segment(audio.tobytes(), duration_s, close_reason, self._segment_index)
+        self._segment_index += 1
+
+        # Reset buffer
+        if keep_overlap and len(audio) >= overlap_samples:
+            overlap = audio[-overlap_samples:]
+            self._audio_buffer = [overlap]
+            self._total_samples = len(overlap)
+        else:
+            self._audio_buffer = []
+            self._total_samples = 0
+
+        self._state = _DetectorState.WAITING_FOR_SPEECH
+        self._in_soft_max_mode = False
+        self._silence_start_sample = 0
+
+    def flush_stop(self) -> None:
+        """Flush remaining buffer on Stop. Implements stop-while-buffering merge logic."""
+        if not self._audio_buffer or self._total_samples == 0:
+            return
+
+        buf_duration_s = self._total_samples / self._sample_rate
+
+        if buf_duration_s >= self._config.min_segment_s:
+            # Normal emit
+            self._emit_segment("stop", keep_overlap=False)
+        else:
+            # Short buffer — attempt merge with previous segment
+            if self._prev_segment_tail is not None:
+                combined_s = self._prev_segment_duration_s + buf_duration_s
+                if combined_s <= self._config.hard_max_segment_s:
+                    # Merge: prepend previous tail to current buffer
+                    current = np.concatenate(self._audio_buffer)
+                    merged = np.concatenate([self._prev_segment_tail, current])
+                    self._audio_buffer = [merged]
+                    self._total_samples = len(merged)
+                    self._emit_segment("stop", keep_overlap=False)
+                else:
+                    # Merge would exceed hard max — emit short buffer as-is
+                    self._emit_segment("stop", keep_overlap=False)
+            else:
+                # No previous segment — emit as-is
+                self._emit_segment("stop", keep_overlap=False)
+
+
+# ============================================================================
 # ФАБРИКА СЕРВИСОВ
 # ============================================================================
 
