@@ -21,6 +21,7 @@ import os
 import subprocess
 import shutil
 import shlex
+import pathlib
 import httpx
 import gi
 from dotenv import load_dotenv
@@ -156,6 +157,16 @@ class WindowPositionChanged:
     is_manual: bool = False
 
 
+@dataclass(frozen=True)
+class SegmentReady:
+    """A VAD-detected audio segment is ready for recognition."""
+
+    audio_data: bytes  # raw int16 bytes
+    duration_s: float  # segment duration for logging
+    close_reason: str  # "silence" | "soft_max" | "hard_max" | "stop"
+    segment_index: int
+
+
 # Union тип для всех действий
 Action = Union[
     UIStart,
@@ -167,6 +178,7 @@ Action = Union[
     RestartDone,
     MonitorChanged,
     WindowPositionChanged,
+    SegmentReady,
 ]
 
 
@@ -1254,6 +1266,14 @@ class PostProcessingProtocol(Protocol):
         ...
 
 
+class VadProtocol(Protocol):
+    """Протокол для VAD бэкенда (определение речевых сегментов)"""
+
+    def detect(self, audio_int16: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
+        """Return list of (start_sample, end_sample) speech segments."""
+        ...
+
+
 # ============================================================================
 # КОНФИГУРАЦИЯ И КОНСТАНТЫ
 # ============================================================================
@@ -1381,6 +1401,19 @@ class AppSettings:
     # Таймауты и задержки
     PASTE_DELAY_MS = get_env_int("FSTT_CLIPBOARD_PASTE_DELAY_MS", 200)
     RESTART_DELAY_SEC = get_env_float("FSTT_RECORD_RESTART_DELAY_SEC", 0.1)
+
+    # Streaming ASR feature flag
+    STREAMING_ENABLED = get_env_bool("FSTT_STREAMING_ENABLED", False)
+
+    # VAD segmentation parameters
+    VAD_END_SILENCE_MS = get_env_int("FSTT_VAD_END_SILENCE_MS", 1200)
+    VAD_MIN_SEGMENT_S = get_env_float("FSTT_VAD_MIN_SEGMENT_S", 10.0)
+    VAD_SOFT_MAX_SEGMENT_S = get_env_float("FSTT_VAD_SOFT_MAX_SEGMENT_S", 30.0)
+    VAD_HARD_MAX_SEGMENT_S = get_env_float("FSTT_VAD_HARD_MAX_SEGMENT_S", 60.0)
+    VAD_START_THRESHOLD = get_env_float("FSTT_VAD_START_THRESHOLD", 0.55)
+    VAD_NEG_THRESHOLD = get_env_float("FSTT_VAD_NEG_THRESHOLD", 0.40)
+    VAD_SPEECH_PAD_MS = get_env_int("FSTT_VAD_SPEECH_PAD_MS", 200)
+    VAD_ENERGY_RMS_THRESHOLD = get_env_float("FSTT_VAD_ENERGY_RMS_THRESHOLD", 0.006)
 
 
 class PasteRulesConfig:
@@ -1593,6 +1626,119 @@ class AppConfig:
     ui = UIConfig
     settings = AppSettings
     window = WindowPositionPersistence
+
+
+# ============================================================================
+# VAD BACKENDS
+# ============================================================================
+
+
+@dataclass
+class VadConfig:
+    """Configuration for VAD backends, populated from AppSettings."""
+
+    end_silence_ms: int = 1200
+    min_segment_s: float = 10.0
+    soft_max_segment_s: float = 30.0
+    hard_max_segment_s: float = 60.0
+    start_threshold: float = 0.55
+    neg_threshold: float = 0.40
+    speech_pad_ms: int = 200
+    energy_rms_threshold: float = 0.006
+
+
+def _silero_model_available() -> bool:
+    """Check if silero-vad model.onnx is present in HF cache (no network call)."""
+    cache_base = pathlib.Path(
+        "~/.cache/huggingface/hub/models--onnx-community--silero-vad"
+    ).expanduser()
+    if not cache_base.exists():
+        return False
+    return any(cache_base.rglob("model.onnx"))
+
+
+class SileroVadBackend:
+    """VAD backend using onnx_asr Silero model. Primary backend."""
+
+    def __init__(self, vad_config: VadConfig):
+        self._vad = onnx_asr.load_vad("silero")
+        self._config = vad_config
+
+    def detect(self, audio_int16: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
+        """Detect speech segments in int16 audio. Returns list of (start_sample, end_sample)."""
+        audio_f32 = audio_int16.astype(np.float32) / 32768.0
+        waveforms = audio_f32.reshape(1, -1)
+        waveforms_len = np.array([audio_f32.shape[0]], dtype=np.int64)
+        segments_iter = next(
+            self._vad.segment_batch(
+                waveforms,
+                waveforms_len,
+                sample_rate,
+                threshold=float(self._config.start_threshold),
+                neg_threshold=float(self._config.neg_threshold),
+                min_speech_duration_ms=float(self._config.min_segment_s * 1000),
+                min_silence_duration_ms=float(self._config.end_silence_ms),
+                max_speech_duration_s=float(self._config.hard_max_segment_s),
+                speech_pad_ms=float(self._config.speech_pad_ms),
+            )
+        )
+        return list(segments_iter)
+
+
+class EnergyVadBackend:
+    """Pure-numpy energy VAD. Fallback when Silero model absent on disk."""
+
+    def __init__(self, vad_config: VadConfig):
+        self._threshold = vad_config.energy_rms_threshold
+        self._frame_ms = 20
+        self._noise_floor: Optional[float] = None
+
+    def calibrate_noise(self, audio_int16: np.ndarray, sample_rate: int) -> None:
+        """Calibrate noise floor from initial audio (first ~300ms)."""
+        samples_300ms = int(sample_rate * 0.3)
+        noise_chunk = audio_int16[:samples_300ms].astype(np.float32) / 32768.0
+        if len(noise_chunk) == 0:
+            return
+        frame_samples = int(sample_rate * self._frame_ms / 1000)
+        frames = np.array_split(noise_chunk, max(1, len(noise_chunk) // frame_samples))
+        rms_values = sorted([np.sqrt(np.mean(f**2)) for f in frames if len(f) > 0])
+        if rms_values:
+            # P90 RMS * 3.0 multiplier
+            p90_idx = int(len(rms_values) * 0.9)
+            self._noise_floor = rms_values[min(p90_idx, len(rms_values) - 1)] * 3.0
+            self._threshold = max(self._threshold, self._noise_floor)
+
+    def detect(self, audio_int16: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
+        """Detect speech segments using energy RMS. Returns list of (start_sample, end_sample)."""
+        audio_f32 = audio_int16.astype(np.float32) / 32768.0
+        frame_samples = int(sample_rate * self._frame_ms / 1000)
+        frames = np.array_split(audio_f32, max(1, len(audio_f32) // frame_samples))
+        rms_values = [np.sqrt(np.mean(f**2)) for f in frames if len(f) > 0]
+
+        segments = []
+        in_speech = False
+        start = 0
+        for i, rms in enumerate(rms_values):
+            sample_pos = i * frame_samples
+            if not in_speech and rms > self._threshold:
+                in_speech = True
+                start = sample_pos
+            elif in_speech and rms <= self._threshold:
+                in_speech = False
+                segments.append((start, sample_pos))
+        if in_speech:
+            segments.append((start, len(audio_f32)))
+        return segments
+
+
+def create_vad_backend(vad_config: VadConfig) -> VadProtocol:
+    """Create VAD backend: Silero if model on disk, energy fallback otherwise."""
+    if _silero_model_available():
+        log("Silero VAD model found, using Silero VAD")
+        return SileroVadBackend(vad_config)
+    else:
+        log("Silero VAD unavailable, using energy VAD")
+        return EnergyVadBackend(vad_config)
 
 
 # ============================================================================

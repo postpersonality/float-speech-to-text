@@ -21,6 +21,7 @@ sys.modules["httpx"] = MagicMock()
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+import fstt as _fstt_module
 from fstt import (
     VadProtocol,
     SileroVadBackend,
@@ -62,7 +63,7 @@ class TestVadProtocol(unittest.TestCase):
         # Protocol runtime check using isinstance (requires runtime_checkable, but
         # structural conformance is enough — verify via hasattr)
         mock_vad = MagicMock()
-        mock_onnx_asr = sys.modules["onnx_asr"]
+        mock_onnx_asr = _fstt_module.onnx_asr
         mock_onnx_asr.load_vad.return_value = mock_vad
         config = VadConfig()
         backend = SileroVadBackend(config)
@@ -79,7 +80,9 @@ class TestSileroVadBackend(unittest.TestCase):
     """Tests for SileroVadBackend: float32 conversion, kwargs, return value."""
 
     def setUp(self):
-        self.mock_onnx_asr = sys.modules["onnx_asr"]
+        # Use the onnx_asr reference that fstt.py itself holds (not sys.modules which
+        # may have been replaced by a different mock instance when loading multiple test files)
+        self.mock_onnx_asr = _fstt_module.onnx_asr
         self.mock_vad = MagicMock()
         self.mock_onnx_asr.load_vad.return_value = self.mock_vad
         self.config = VadConfig()
@@ -303,8 +306,8 @@ class TestSileroAvailability(unittest.TestCase):
         """Availability probe is purely filesystem-based — no network."""
         import pathlib
         # If it tries httpx or onnx_asr.download, the mock will record the call
-        mock_onnx_asr = sys.modules["onnx_asr"]
-        mock_onnx_asr.reset_mock()
+        mock_onnx_asr = _fstt_module.onnx_asr
+        mock_onnx_asr.load_vad.reset_mock()
 
         with patch.object(pathlib.Path, "exists", return_value=False):
             _silero_model_available()
