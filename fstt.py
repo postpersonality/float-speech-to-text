@@ -1751,8 +1751,10 @@ class ResilientVadBackend:
     - If primary_available=False (model file absent): use EnergyVadBackend.
 
     Runtime behavior (detect() failures):
-    - On detect() failure: retry Silero reinit. If retry fails: fall back to
-      energy VAD for that single chunk. Next chunk tries Silero again.
+    - On first detect() failure: permanently fall back to EnergyVadBackend.
+      Silero reinit is NOT attempted in the callback thread because load_vad()
+      may hang (network access to HuggingFace), which would block the
+      sounddevice callback and cause audio loss.
     """
 
     def __init__(self, vad_config: VadConfig, primary_available: bool):
@@ -1777,16 +1779,13 @@ class ResilientVadBackend:
             try:
                 return self._primary.detect(audio_int16, sample_rate)
             except Exception as e:
-                log(f"Silero VAD inference failed: {e}, retrying with fresh model...")
-                # Retry: reinit Silero
-                try:
-                    self._primary = SileroVadBackend(self._config)
-                    return self._primary.detect(audio_int16, sample_rate)
-                except Exception as e2:
-                    log(f"Silero VAD retry failed: {e2}, falling back to energy for this chunk")
-                    if self._fallback is None:
-                        self._fallback = EnergyVadBackend(self._config)
-                    return self._fallback.detect(audio_int16, sample_rate)
+                # Permanent fallback: don't retry Silero reinit in the callback
+                # thread — load_vad() may hang on network access, blocking audio.
+                log(f"Silero VAD inference failed: {e}, permanently switching to energy VAD")
+                self._primary = None
+                if self._fallback is None:
+                    self._fallback = EnergyVadBackend(self._config)
+                return self._fallback.detect(audio_int16, sample_rate)
         # Primary not available, use fallback
         if self._fallback is None:
             self._fallback = EnergyVadBackend(self._config)
@@ -1811,15 +1810,30 @@ class EndpointDetector:
 
     States: WAITING_FOR_SPEECH -> IN_SPEECH -> TRAILING_SILENCE -> ...
 
-    The detector accumulates audio chunks in a buffer and calls
-    self._vad.detect() on the full buffer after each feed_audio() call.
-    VAD results (start_sample, end_sample) pairs are used to drive FSM
-    transitions and determine when to emit segment-ready callbacks.
+    The detector accumulates audio chunks in a buffer and periodically calls
+    self._vad.detect() on the full buffer (every _VAD_INTERVAL_S seconds of
+    new audio). Hard-max check runs on every chunk (cheap comparison).
     """
 
     # Silence threshold in ms when in soft-max micro-pause mode.
     # Lowered from default end_silence_ms to aggressively find short pauses.
     _SOFT_MAX_SILENCE_MS = 650
+
+    # Minimum interval between VAD calls, in seconds of new audio.
+    # Controls the tradeoff between latency and CPU usage.
+    # 0 = run VAD on every feed_audio (for tests with MockVad).
+    # Production: pass vad_interval_s=0.5 to run VAD ~2x/sec.
+    _VAD_INTERVAL_S = 0.0
+
+    # Minimum buffer size before first VAD call (avoids Silero "window shape" errors).
+    # 0 = no minimum (for tests). Production: pass min_vad_buffer_s=1.0.
+    _MIN_VAD_BUFFER_S = 0.0
+
+    # Sliding window size for VAD calls, in seconds.
+    # Only the last N seconds of audio are passed to VAD.detect().
+    # This keeps each VAD call O(1) instead of O(buffer_size).
+    # 0 = use full buffer (for tests). Production: pass vad_window_s=5.0.
+    _VAD_WINDOW_S = 0.0
 
     def __init__(
         self,
@@ -1827,6 +1841,9 @@ class EndpointDetector:
         config: VadConfig,
         on_segment: Callable,  # (bytes, float, str, int) -> None
         sample_rate: int = 16000,
+        vad_interval_s: Optional[float] = None,
+        vad_window_s: Optional[float] = None,
+        min_vad_buffer_s: Optional[float] = None,
     ):
         self._vad = vad
         self._config = config
@@ -1841,69 +1858,93 @@ class EndpointDetector:
         self._in_soft_max_mode: bool = False
         self._prev_segment_tail: Optional[np.ndarray] = None  # for stop-flush merge
         self._prev_segment_duration_s: float = 0.0
+        self._samples_since_last_vad: int = 0  # new audio since last VAD call
+
+        interval = vad_interval_s if vad_interval_s is not None else self._VAD_INTERVAL_S
+        window = vad_window_s if vad_window_s is not None else self._VAD_WINDOW_S
+        min_buf = min_vad_buffer_s if min_vad_buffer_s is not None else self._MIN_VAD_BUFFER_S
+        self._vad_interval_samples: int = int(interval * sample_rate)
+        self._min_vad_buffer_samples: int = int(min_buf * sample_rate)
+        self._vad_window_samples: int = int(window * sample_rate)  # 0 = full buffer
 
     @property
     def state(self) -> _DetectorState:
         return self._state
 
     def feed_audio(self, chunk_int16: np.ndarray) -> None:
-        """Consume an audio chunk, run VAD on accumulated buffer, drive FSM."""
+        """Consume an audio chunk, periodically run VAD, drive FSM."""
         self._audio_buffer.append(chunk_int16)
         self._total_samples += len(chunk_int16)
+        self._samples_since_last_vad += len(chunk_int16)
 
         accumulated_s = self._total_samples / self._sample_rate
 
-        # Check hard max unconditionally — emit and continue
+        # Check hard max unconditionally — cheap comparison, no VAD needed
         if accumulated_s >= self._config.hard_max_segment_s:
             self._emit_segment("hard_max", keep_overlap=True)
             return
 
-        # Run VAD on the full accumulated buffer
+        # Throttle VAD calls: skip if not enough new audio since last call
+        # or buffer too small for reliable VAD (avoids Silero "window shape" errors)
+        if (self._total_samples < self._min_vad_buffer_samples
+                or self._samples_since_last_vad < self._vad_interval_samples):
+            return
+
+        self._samples_since_last_vad = 0
+
+        # Run VAD. If vad_window_samples > 0, use a sliding window (O(1) per call).
+        # Otherwise use full buffer (for tests / short recordings).
         full_audio = np.concatenate(self._audio_buffer)
-        segments = self._vad.detect(full_audio, self._sample_rate)
+        if self._vad_window_samples > 0 and len(full_audio) > self._vad_window_samples:
+            window_start = len(full_audio) - self._vad_window_samples
+            window = full_audio[window_start:]
+            raw_segments = self._vad.detect(window, self._sample_rate)
+            segments = [(s + window_start, e + window_start) for s, e in raw_segments]
+        else:
+            segments = self._vad.detect(full_audio, self._sample_rate)
+
+        # Determine if speech reaches the end of the window
+        window_end = len(full_audio)
+        speech_at_end = bool(segments) and segments[-1][1] >= window_end
 
         if self._state == _DetectorState.WAITING_FOR_SPEECH:
             if segments:
                 self._state = _DetectorState.IN_SPEECH
 
         elif self._state == _DetectorState.IN_SPEECH:
-            if segments:
-                last_end = segments[-1][1]
-                # If last segment ends before buffer end, there is trailing silence
-                if last_end < self._total_samples:
-                    self._silence_start_sample = last_end
-                    self._state = _DetectorState.TRAILING_SILENCE
-                    self._check_trailing_silence()
-                else:
-                    # Speech continues to end of buffer — check soft_max
-                    if (accumulated_s >= self._config.soft_max_segment_s
-                            and not self._in_soft_max_mode):
-                        self._in_soft_max_mode = True
-                        log("EndpointDetector: soft_max reached, entering micro-pause mode")
+            if speech_at_end:
+                # Speech continues to end of buffer — check soft_max
+                if (accumulated_s >= self._config.soft_max_segment_s
+                        and not self._in_soft_max_mode):
+                    self._in_soft_max_mode = True
+                    log("EndpointDetector: soft_max reached, entering micro-pause mode")
+            elif segments:
+                # Last segment ends before buffer end → trailing silence
+                self._silence_start_sample = segments[-1][1]
+                self._state = _DetectorState.TRAILING_SILENCE
+                self._check_trailing_silence()
             else:
-                # No segments at all — treat as silence from the start
-                self._silence_start_sample = 0
+                # No segments in window — silence
+                self._silence_start_sample = window_start
                 self._state = _DetectorState.TRAILING_SILENCE
                 self._check_trailing_silence()
 
         elif self._state == _DetectorState.TRAILING_SILENCE:
-            if segments:
-                last_end = segments[-1][1]
-                if last_end >= self._total_samples:
-                    # Speech detected again up to end of buffer
-                    self._state = _DetectorState.IN_SPEECH
-                    # Re-check soft max now that we're back in speech
-                    if (accumulated_s >= self._config.soft_max_segment_s
-                            and not self._in_soft_max_mode):
-                        self._in_soft_max_mode = True
-                        log("EndpointDetector: soft_max reached, entering micro-pause mode")
-                else:
-                    # Still trailing silence at end
-                    self._silence_start_sample = last_end
-                    self._check_trailing_silence()
+            if speech_at_end:
+                # Speech detected again up to end of buffer
+                self._state = _DetectorState.IN_SPEECH
+                # Re-check soft max now that we're back in speech
+                if (accumulated_s >= self._config.soft_max_segment_s
+                        and not self._in_soft_max_mode):
+                    self._in_soft_max_mode = True
+                    log("EndpointDetector: soft_max reached, entering micro-pause mode")
+            elif segments:
+                # Still trailing silence at end
+                self._silence_start_sample = segments[-1][1]
+                self._check_trailing_silence()
             else:
-                # No segments — silence covers everything
-                self._silence_start_sample = 0
+                # No segments — silence covers entire window
+                self._silence_start_sample = window_start
                 self._check_trailing_silence()
 
     def _check_trailing_silence(self) -> None:
@@ -2475,6 +2516,10 @@ class SpeechService:
                 config=self._vad_config,
                 on_segment=self._on_segment_ready,
                 sample_rate=self.config.audio.SAMPLE_RATE,
+                # Production: throttle VAD calls + sliding window for real-time perf
+                vad_interval_s=0.5,
+                vad_window_s=5.0,
+                min_vad_buffer_s=1.0,
             )
             log("Streaming session started with EndpointDetector")
 

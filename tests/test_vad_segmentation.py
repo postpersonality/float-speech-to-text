@@ -1226,37 +1226,13 @@ class TestSileroRuntimeRecovery(unittest.TestCase):
         import numpy as np
         return np.zeros(samples, dtype=np.int16)
 
-    def test_silero_crash_retries(self):
-        """If SileroVadBackend.detect() raises Exception at runtime, retry with fresh Silero reinit."""
-        good_result = [(0, 1000)]
-        call_count = {"n": 0}
-
-        def make_backend(config):
-            mock = MagicMock()
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                # First instance: detect() raises
-                mock.detect.side_effect = RuntimeError("ONNX crash")
-            else:
-                # Reinit instance: detect() succeeds
-                mock.detect.return_value = good_result
-            return mock
-
-        with patch("fstt.SileroVadBackend", side_effect=make_backend):
-            backend = ResilientVadBackend(self.config, primary_available=True)
-            result = backend.detect(self._make_audio(), 16000)
-
-        # Should have retried (called SileroVadBackend twice) and returned good result
-        self.assertEqual(call_count["n"], 2)
-        self.assertEqual(result, good_result)
-
-    def test_silero_retry_fails_uses_energy(self):
-        """If runtime retry also fails, use EnergyVadBackend for that chunk only."""
+    def test_silero_crash_falls_back_to_energy(self):
+        """If SileroVadBackend.detect() raises at runtime, permanently switch to energy VAD."""
         energy_result = [(0, 500)]
 
         def make_silero(config):
             mock = MagicMock()
-            mock.detect.side_effect = RuntimeError("ONNX crash always")
+            mock.detect.side_effect = RuntimeError("ONNX crash")
             return mock
 
         def make_energy(config):
@@ -1269,23 +1245,17 @@ class TestSileroRuntimeRecovery(unittest.TestCase):
                 backend = ResilientVadBackend(self.config, primary_available=True)
                 result = backend.detect(self._make_audio(), 16000)
 
+        # Should have fallen back to energy (no Silero reinit attempt)
         self.assertEqual(result, energy_result)
+        self.assertIsNone(backend._primary)  # Silero permanently disabled
 
-    def test_subsequent_chunks_try_silero_again(self):
-        """After falling back to energy for one chunk, next chunk attempts Silero again."""
+    def test_permanent_fallback_after_silero_crash(self):
+        """After Silero fails, all subsequent chunks use energy VAD permanently."""
         energy_result = [(0, 500)]
-        silero_result = [(0, 800)]
-        call_count = {"silero": 0}
 
         def make_silero(config):
             mock = MagicMock()
-            call_count["silero"] += 1
-            if call_count["silero"] <= 2:
-                # First instance (constructor + retry on first detect): crashes
-                mock.detect.side_effect = RuntimeError("crash")
-            else:
-                # Third instance (reinit for second chunk): succeeds
-                mock.detect.return_value = silero_result
+            mock.detect.side_effect = RuntimeError("ONNX crash")
             return mock
 
         def make_energy(config):
@@ -1297,13 +1267,37 @@ class TestSileroRuntimeRecovery(unittest.TestCase):
             with patch("fstt.EnergyVadBackend", side_effect=make_energy):
                 backend = ResilientVadBackend(self.config, primary_available=True)
 
-                # First chunk: Silero fails -> retry fails -> energy fallback
+                # First chunk: Silero fails -> permanent energy fallback
                 result1 = backend.detect(self._make_audio(), 16000)
                 self.assertEqual(result1, energy_result)
 
-                # Second chunk: tries Silero again (reinit)
+                # Second chunk: uses energy directly (no Silero reinit attempt)
                 result2 = backend.detect(self._make_audio(), 16000)
-                self.assertEqual(result2, silero_result)
+                self.assertEqual(result2, energy_result)
+                self.assertIsNone(backend._primary)
+
+    def test_no_silero_reinit_on_failure(self):
+        """Silero reinit is NOT attempted on detect failure (would hang callback thread)."""
+        silero_construct_count = {"n": 0}
+
+        def make_silero(config):
+            silero_construct_count["n"] += 1
+            mock = MagicMock()
+            mock.detect.side_effect = RuntimeError("ONNX crash")
+            return mock
+
+        def make_energy(config):
+            mock = MagicMock()
+            mock.detect.return_value = []
+            return mock
+
+        with patch("fstt.SileroVadBackend", side_effect=make_silero):
+            with patch("fstt.EnergyVadBackend", side_effect=make_energy):
+                backend = ResilientVadBackend(self.config, primary_available=True)
+                backend.detect(self._make_audio(), 16000)
+
+        # SileroVadBackend constructed exactly ONCE (at init), NOT retried on failure
+        self.assertEqual(silero_construct_count["n"], 1)
 
     def test_constructor_error_propagates_when_model_present(self):
         """When primary_available=True but SileroVadBackend() raises, the exception propagates.
