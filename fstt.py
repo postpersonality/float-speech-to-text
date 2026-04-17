@@ -13,8 +13,7 @@ import numpy as np
 import sounddevice as sd
 import onnx_asr
 import threading
-from optimum.onnxruntime import ORTModelForSpeechSeq2Seq
-from transformers import AutoProcessor, pipeline as hf_pipeline
+import onnxruntime as ort
 import signal
 import json
 import os
@@ -67,7 +66,7 @@ class State:
     phase: Phase = Phase.IDLE
 
     # Настройки (изменяемые в runtime)
-    llm_enabled: bool = True  # Use alternative ASR model (Whisper) instead of gigaam
+    llm_enabled: bool = True  # Use alternative English ASR model instead of gigaam
     auto_paste: bool = True
     copy_method: str = "clipboard"  # "clipboard" | "primary"
     smart_text_processing: bool = False
@@ -1312,8 +1311,9 @@ class AudioConfig:
     SAMPLE_WIDTH = 2
     MODEL_NAME = os.environ.get("FSTT_ONNX_ASR_MODEL", "gigaam-v3-e2e-rnnt")
     ALT_ASR_MODEL = os.environ.get(
-        "FSTT_ONNX_ASR_MODEL_ALT", "onnx-community/whisper-medium.en_timestamped"
+        "FSTT_ONNX_ASR_MODEL_ALT", "tristanripke/cohere-transcribe-onnx-int8"
     )
+    ALT_ASR_MAX_NEW_TOKENS = get_env_int("FSTT_ONNX_ASR_MODEL_ALT_MAX_NEW_TOKENS", 256)
     WAV_FILE = "recording.wav"
 
 
@@ -1327,7 +1327,7 @@ class UIConfig:
     ICON_PROCESSING = "⋯"
     ICON_CLOSE = "✕"
     ICON_RESTART = "↻"
-    ICON_ALT_MODEL_ON = "EN"  # Whisper (English model)
+    ICON_ALT_MODEL_ON = "EN"  # Cohere (English model)
     ICON_ALT_MODEL_OFF = "RU"  # Gigaam (Russian model)
     BOX_SPACING = 5
     BOX_MARGIN = 10
@@ -2243,7 +2243,6 @@ class ClipboardService:
             log(f"❌ Ошибка копирования в primary selection через GTK: {e}")
             return False
 
-
 class PasteService:
     """Сервис для вставки текста через эмуляцию клавиатуры (wtype)"""
 
@@ -2425,6 +2424,293 @@ class WindowDetector:
             return None
 
 
+class CohereOnnxEnglishRecognizer:
+    """English ASR runner for self-contained Cohere ONNX exports."""
+
+    ENCODER_FILE = "cohere-encoder.int8.onnx"
+    ENCODER_DATA_FILE = "cohere-encoder.int8.onnx.data"
+    DECODER_FILE = "cohere-decoder.int8.onnx"
+    DECODER_DATA_FILE = "cohere-decoder.int8.onnx.data"
+    TOKENS_FILE = "tokens.txt"
+
+    N_LAYERS = 8
+    HEADS = 8
+    HEAD_DIM = 128
+    MAX_CTX = 1024
+    CACHE_SHAPE = (N_LAYERS, 1, HEADS, MAX_CTX, HEAD_DIM)
+    CHUNK_SECONDS = 30
+    OVERLAP_SECONDS = 5
+
+    def __init__(self, model_ref: str, max_new_tokens: int, language: str = "en"):
+        self.model_ref = model_ref
+        self.max_new_tokens = max_new_tokens
+        self.language = language
+
+        self.model_dir: Optional[pathlib.Path] = None
+        self.encoder_session = None
+        self.decoder_session = None
+        self.id_to_token: dict[int, str] = {}
+        self.token_to_id: dict[str, int] = {}
+        self.prompt_ids: list[int] = []
+        self.eos_id: Optional[int] = None
+
+    def transcribe(self, wav_path: str) -> Optional[str]:
+        """Runs English ASR against a WAV file."""
+        self._ensure_loaded()
+
+        audio = self._load_audio_from_wav(wav_path)
+        chunks = self._iter_audio_chunks(audio)
+        if len(chunks) > 1:
+            log(
+                f"ℹ️  English ONNX audio is longer than {self.CHUNK_SECONDS}s, "
+                f"splitting into {len(chunks)} chunks"
+            )
+        texts = []
+        for idx, chunk_audio in enumerate(chunks, start=1):
+            log(
+                f"🔍 English ONNX: transcribing chunk {idx}/{len(chunks)} "
+                f"({len(chunk_audio) / 16000:.1f}s)"
+            )
+            token_ids = self._decode_chunk(chunk_audio)
+            chunk_text = self._detokenize(token_ids)
+            if chunk_text:
+                texts.append(chunk_text)
+
+        text = " ".join(texts).strip()
+        return text or None
+
+    def _ensure_loaded(self) -> None:
+        if (
+            self.model_dir is not None
+            and self.encoder_session is not None
+            and self.decoder_session is not None
+            and self.prompt_ids
+            and self.eos_id is not None
+        ):
+            return
+
+        self.model_dir = self._resolve_model_dir()
+        self._validate_model_dir(self.model_dir, self.model_ref)
+        self.id_to_token, self.token_to_id = self._load_tokens(
+            self.model_dir / self.TOKENS_FILE
+        )
+        self.prompt_ids = self._build_prompt_ids(self.language, self.token_to_id)
+        self.eos_id = self.token_to_id["<|endoftext|>"]
+
+        session_options = ort.SessionOptions()
+        session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        providers = self._get_execution_providers()
+
+        self.encoder_session = ort.InferenceSession(
+            str(self.model_dir / self.ENCODER_FILE),
+            sess_options=session_options,
+            providers=providers,
+        )
+        self.decoder_session = ort.InferenceSession(
+            str(self.model_dir / self.DECODER_FILE),
+            sess_options=session_options,
+            providers=providers,
+        )
+        log(f"✅ Cohere English model loaded from {self.model_dir}")
+
+    def _resolve_model_dir(self) -> pathlib.Path:
+        local_dir = pathlib.Path(self.model_ref).expanduser()
+        if local_dir.is_dir():
+            return local_dir
+
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as e:
+            raise RuntimeError(
+                "huggingface_hub is required to download the English Cohere model"
+            ) from e
+
+        download_kwargs = {
+            "repo_id": self.model_ref,
+            "allow_patterns": [
+                self.ENCODER_FILE,
+                self.ENCODER_DATA_FILE,
+                self.DECODER_FILE,
+                self.DECODER_DATA_FILE,
+                self.TOKENS_FILE,
+            ],
+        }
+
+        try:
+            cached_path = pathlib.Path(
+                snapshot_download(local_files_only=True, **download_kwargs)
+            )
+            self._validate_model_dir(cached_path, self.model_ref)
+            log(f"📦 Использую локальный кэш EN-модели: {cached_path}")
+            return cached_path
+        except Exception:
+            pass
+
+        try:
+            return pathlib.Path(snapshot_download(**download_kwargs))
+        except Exception as e:
+            raise RuntimeError(
+                "failed to download self-contained Cohere ONNX model"
+            ) from e
+
+    def _decode_chunk(self, audio_chunk: np.ndarray) -> list[int]:
+        """Greedy decoder over a single mel chunk."""
+        encoder_outputs = self.encoder_session.run(
+            None,
+            {"audio": audio_chunk.reshape(1, -1).astype(np.float32)},
+        )
+        cross_k, cross_v = encoder_outputs[:2]
+        self_k = np.zeros(self.CACHE_SHAPE, dtype=np.float32)
+        self_v = np.zeros(self.CACHE_SHAPE, dtype=np.float32)
+        current = np.array([self.prompt_ids], dtype=np.int64)
+        offset = np.array(0, dtype=np.int64)
+        generated: list[int] = []
+
+        for _ in range(self.max_new_tokens):
+            decoder_outputs = self.decoder_session.run(
+                None,
+                {
+                    "tokens": current,
+                    "in_n_layer_self_k_cache": self_k,
+                    "in_n_layer_self_v_cache": self_v,
+                    "n_layer_cross_k": cross_k,
+                    "n_layer_cross_v": cross_v,
+                    "offset": offset,
+                },
+            )
+            logits, self_k, self_v = decoder_outputs[:3]
+            next_token = int(np.argmax(logits[0, -1, :]))
+            if next_token == self.eos_id:
+                break
+            generated.append(next_token)
+            offset = np.array(int(offset) + current.shape[1], dtype=np.int64)
+            current = np.array([[next_token]], dtype=np.int64)
+
+        return generated
+
+    def _detokenize(self, token_ids: list[int]) -> str:
+        pieces = []
+        for token_id in token_ids:
+            token = self.id_to_token.get(token_id, "")
+            if token.startswith("<|") and token.endswith("|>"):
+                continue
+            pieces.append(token)
+        return "".join(pieces).replace("▁", " ").strip()
+
+    @classmethod
+    def _validate_model_dir(
+        cls, model_dir: pathlib.Path, model_ref: Optional[str] = None
+    ) -> None:
+        missing = [
+            file_name
+            for file_name in [
+                cls.ENCODER_FILE,
+                cls.ENCODER_DATA_FILE,
+                cls.DECODER_FILE,
+                cls.TOKENS_FILE,
+            ]
+            if not (model_dir / file_name).exists()
+        ]
+        if missing:
+            hint = ""
+            if model_ref:
+                hint = (
+                    f" Configured EN model '{model_ref}' is not a compatible Cohere ONNX export. "
+                    "Set FSTT_ONNX_ASR_MODEL_ALT=tristanripke/cohere-transcribe-onnx-int8."
+                )
+            raise RuntimeError(
+                f"Cohere ONNX model directory is missing files: {', '.join(missing)}.{hint}"
+            )
+
+    @staticmethod
+    def _load_tokens(tokens_path: pathlib.Path) -> tuple[dict[int, str], dict[str, int]]:
+        id_to_token: dict[int, str] = {}
+        with tokens_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").rsplit(" ", 1)
+                if len(parts) != 2:
+                    continue
+                token, token_id = parts
+                id_to_token[int(token_id)] = token
+        token_to_id = {token: token_id for token_id, token in id_to_token.items()}
+        return id_to_token, token_to_id
+
+    @staticmethod
+    def _build_prompt_ids(language: str, token_to_id: dict[str, int]) -> list[int]:
+        prompt_tokens = [
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|emo:undefined|>",
+            f"<|{language}|>",
+            f"<|{language}|>",
+            "<|pnc|>",
+            "<|noitn|>",
+            "<|notimestamp|>",
+            "<|nodiarize|>",
+        ]
+        missing = [token for token in prompt_tokens if token not in token_to_id]
+        if missing:
+            raise RuntimeError(f"token(s) not found in vocabulary: {', '.join(missing)}")
+        return [token_to_id[token] for token in prompt_tokens]
+
+    @classmethod
+    def _iter_audio_chunks(cls, audio: np.ndarray, sample_rate: int = 16000) -> list[np.ndarray]:
+        chunk_samples = cls.CHUNK_SECONDS * sample_rate
+        stride_samples = max(
+            int((cls.CHUNK_SECONDS - cls.OVERLAP_SECONDS) * sample_rate),
+            sample_rate,
+        )
+
+        if len(audio) <= chunk_samples:
+            return [audio]
+
+        chunks = []
+        start = 0
+        while start < len(audio):
+            end = min(start + chunk_samples, len(audio))
+            chunks.append(audio[start:end])
+            if end >= len(audio):
+                break
+            start += stride_samples
+        return chunks
+
+    @staticmethod
+    def _load_audio_from_wav(wav_path: str) -> np.ndarray:
+        with wave.open(wav_path, "rb") as wav_file:
+            sample_rate = wav_file.getframerate()
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            audio_bytes = wav_file.readframes(wav_file.getnframes())
+
+        if sample_width != 2:
+            raise RuntimeError(
+                f"unsupported WAV sample width {sample_width}; expected 16-bit PCM"
+            )
+        if sample_rate != 16000:
+            raise RuntimeError(
+                f"unsupported sample rate {sample_rate}; expected exactly 16000 Hz"
+            )
+
+        audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+        if channels > 1:
+            audio = audio.reshape(-1, channels).mean(axis=1)
+        audio /= 32768.0
+        return audio
+
+    @staticmethod
+    def _get_execution_providers() -> list[str]:
+        preferred = [
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+        available = ort.get_available_providers()
+        selected = [provider for provider in preferred if provider in available]
+        return selected or ["CPUExecutionProvider"]
+
+
 class SpeechService:
     """Сервис для записи и распознавания речи"""
 
@@ -2434,8 +2720,7 @@ class SpeechService:
         self.is_recording = False
         self.stream = None
         self.model = None
-        self.whisper_model = None
-        self.whisper_pipeline = None
+        self.english_model = None
         self._stream_lock = threading.Lock()
 
         # Streaming VAD state (only active when STREAMING_ENABLED)
@@ -2622,7 +2907,7 @@ class SpeechService:
     def _recognize(self, use_alt_model=False):
         """Распознаёт речь из WAV файла"""
         if use_alt_model:
-            return self._recognize_whisper()
+            return self._recognize_english_model()
 
         log(f"🧠 Загружаю модель {self.config.audio.MODEL_NAME}...")
 
@@ -2645,40 +2930,32 @@ class SpeechService:
             log(f"❌ Ошибка распознавания: {e}")
             return None
 
-    def _load_whisper_model(self):
-        """Загружает Whisper модель (lazy loading)"""
-        if self.whisper_pipeline is not None:
+    def _load_english_model(self):
+        """Загружает Cohere English ONNX модель (lazy loading)."""
+        if self.english_model is not None:
             return
 
         model_id = self.config.audio.ALT_ASR_MODEL
-        log(f"🧠 Загружаю Whisper модель {model_id}...")
+        log(f"🧠 Загружаю английскую Cohere модель {model_id}...")
 
-        self.whisper_model = ORTModelForSpeechSeq2Seq.from_pretrained(
-            model_id, subfolder="onnx"
+        self.english_model = CohereOnnxEnglishRecognizer(
+            model_ref=model_id,
+            max_new_tokens=self.config.audio.ALT_ASR_MAX_NEW_TOKENS,
         )
-        processor = AutoProcessor.from_pretrained(model_id)
+        self.english_model._ensure_loaded()
 
-        self.whisper_pipeline = hf_pipeline(
-            "automatic-speech-recognition",
-            model=self.whisper_model,
-            tokenizer=processor.tokenizer,
-            feature_extractor=processor.feature_extractor,
-        )
-        log("✅ Whisper модель загружена")
-
-    def _recognize_whisper(self):
-        """Распознаёт речь через Whisper"""
+    def _recognize_english_model(self):
+        """Распознаёт речь через Cohere English ONNX."""
         try:
-            self._load_whisper_model()
-            result = self.whisper_pipeline(self.config.audio.WAV_FILE)
-            text = result["text"]
+            self._load_english_model()
+            text = self.english_model.transcribe(self.config.audio.WAV_FILE)
             if text and text.strip():
-                log(f"📝 Распознано (Whisper): {text}")
+                log(f"📝 Распознано (Cohere EN): {text}")
             else:
-                log("⚠️  Whisper вернул пустой текст")
+                log("⚠️  Cohere English model returned empty text")
             return text
         except Exception as e:
-            log(f"❌ Ошибка Whisper: {e}")
+            log(f"❌ Ошибка Cohere English ASR: {e}")
             return None
 
 
