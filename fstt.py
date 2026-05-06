@@ -2098,13 +2098,68 @@ class StreamingSession:
 
 
 class TranscriptAssembler:
-    """Placeholder; full implementation lands in Plan 02-01 Task 2."""
+    """Reads transcript.jsonl, sorts records by index, applies word-level
+    boundary dedup between adjacent segment records, inserts visible
+    markers for error records, returns space-joined final text.
+
+    Dedup uses normalization (lowercase + trailing punctuation strip) for
+    matching ONLY; the original tokens of segment N+1 are preserved in
+    the output. Error records always break the dedup chain — adjacent
+    pairs separated by an error are never deduped against each other.
+    """
 
     def __init__(self, dedup_window_words: int = 15):
         self._window = dedup_window_words
 
     def assemble(self, jsonl_path: str) -> str:
-        raise NotImplementedError("TranscriptAssembler.assemble not yet implemented")
+        records = self._load_jsonl(jsonl_path)
+        records.sort(key=lambda r: r["index"])
+        parts: list[str] = []
+        for i, rec in enumerate(records):
+            if rec["type"] == "error":
+                parts.append(self._error_marker(rec))
+            else:
+                text = rec["text"]
+                if i > 0 and records[i - 1]["type"] == "segment":
+                    text = self._dedup(records[i - 1]["text"], text)
+                parts.append(text)
+        return " ".join(parts)
+
+    @staticmethod
+    def _load_jsonl(path: str) -> list[dict]:
+        records: list[dict] = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        records.append(json.loads(line))
+        except FileNotFoundError:
+            pass
+        return records
+
+    @staticmethod
+    def _error_marker(rec: dict) -> str:
+        idx = rec["index"]
+        dur = float(rec.get("duration_s", 0.0))
+        return f"[!! сегмент {idx} не распознан, ~{dur:.0f}с утрачено]"
+
+    def _dedup(self, prev_text: str, next_text: str) -> str:
+        prev_words = prev_text.split()
+        next_words = next_text.split()
+        if not prev_words or not next_words:
+            return next_text
+        prev_tail = prev_words[-self._window:]
+        next_head = next_words[:self._window]
+        max_k = min(len(prev_tail), len(next_head))
+        for k in range(max_k, 0, -1):
+            if self._norm(prev_tail[-k:]) == self._norm(next_head[:k]):
+                return " ".join(next_words[k:])
+        return next_text
+
+    @staticmethod
+    def _norm(tokens: list[str]) -> list[str]:
+        return [t.lower().rstrip(".,!?;:").strip() for t in tokens]
 
 
 # ============================================================================
