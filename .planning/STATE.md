@@ -3,12 +3,13 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: unknown
-last_updated: "2026-05-06T21:43:13Z"
+stopped_at: Completed 02-02-PLAN.md (StreamingAsrWorker). 153 tests passing.
+last_updated: "2026-05-06T21:52:07.106Z"
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 7
-  completed_plans: 4
+  completed_plans: 5
 ---
 
 # Project State: Float Speech-to-Text — Streaming ASR Milestone
@@ -24,7 +25,7 @@ progress:
 ## Current Position
 
 Phase: 02 (streaming-session-and-transcript-assembly) — EXECUTING
-Plan: 2 of 4 (next: 02-02-PLAN.md — StreamingAsrWorker)
+Plan: 3 of 4 (next: 02-03-PLAN.md — SpeechService streaming integration)
 
 ## Performance Metrics
 
@@ -38,6 +39,7 @@ Plan: 2 of 4 (next: 02-02-PLAN.md — StreamingAsrWorker)
 | Phase 01-vad-backends-and-segmentation P02 | 4min | 2 tasks | 2 files |
 | Phase 01-vad-backends-and-segmentation P03 | 4min | 1 tasks | 2 files |
 | Phase 02-streaming-session-and-transcript-assembly P01 | 3min | 2 tasks | 2 files |
+| Phase 02-streaming-session-and-transcript-assembly P02 | 3min | 1 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -62,6 +64,11 @@ Plan: 2 of 4 (next: 02-02-PLAN.md — StreamingAsrWorker)
 | TranscriptAssembler missing-JSONL = empty | FileNotFoundError treated as 0 records so finalize is robust to a crash before the worker writes anything |
 | Dedup: normalization for matching only, original tokens preserved | Lowercase + trailing-punctuation strip used to find overlap; the kept tail of segment N+1 retains original casing/whitespace |
 | Phase 2 env naming pattern locked | FSTT_RECORDINGS_DIR, FSTT_RECORDINGS_KEEP_LAST, FSTT_ASR_MAX_ATTEMPTS, FSTT_ASR_RETRY_REINIT_MODEL, FSTT_DEDUP_WINDOW_WORDS |
+| StreamingAsrWorker: single daemon thread + queue.Queue with task_done/join; sentinel-driven shutdown | FIFO ordering matches Phase 2 CONTEXT.md decision; daemon avoids blocking app exit; sentinel + thread.join is the cleanest cross-thread shutdown pattern |
+| Worker captures session_id at construction; is_session_active(sid) checked before every disk write | Stale results from prior recordings (e.g. ASR outliving stop+restart) cannot bleed into a newer session's transcript.jsonl — STATE.md flagged this as critical pitfall |
+| Worker task_done() in finally clause | drain() must never hang; an exception in _process must not strand a queue item |
+| WAV written before FIRST recognize attempt only; retries reuse on-disk WAV | Avoids redundant I/O between attempts; enables manual debugging of segments that failed all retries |
+| All ASR exceptions are retryable (no exception classification) | Matches CONTEXT.md decision; simpler contract; max_attempts=2 default already bounds the retry cost |
 
 ### Critical Pitfalls (from research)
 
@@ -84,9 +91,9 @@ None.
 
 ## Session Continuity
 
-**Last session:** 2026-05-06T21:43:13Z
-**Stopped at:** Completed 02-01-PLAN.md (StreamingSession + TranscriptAssembler). 137 tests passing.
-**Next action:** `/gsd:execute-plan 02 02` to execute Plan 02-02 (StreamingAsrWorker background thread + queue + JSONL + retry + session-id guard).
+**Last session:** 2026-05-06T21:52:07.102Z
+**Stopped at:** Completed 02-02-PLAN.md (StreamingAsrWorker). 153 tests passing.
+**Next action:** `/gsd:execute-plan 02 03` to execute Plan 02-03 (SpeechService streaming integration: wire StreamingAsrWorker into SpeechService.start/stop_and_recognize).
 
 ### Research Flags
 
@@ -101,4 +108,4 @@ None.
 
 ---
 *State initialized: 2026-03-21*
-*Last updated: 2026-05-07 after Plan 02-01 execution*
+*Last updated: 2026-05-07 after Plan 02-02 execution*
