@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: unknown
-last_updated: "2026-03-22T20:46:59.503Z"
+last_updated: "2026-05-06T20:43:54.682Z"
 progress:
   total_phases: 6
   completed_phases: 1
@@ -17,14 +17,14 @@ progress:
 
 **Core value:** Accurate, low-latency local speech-to-text that works reliably for both short commands and long dictations, pasting results directly into whatever app the user is working in.
 
-**Current focus:** Phase 01 — vad-backends-and-segmentation
+**Current focus:** Phase null
 
 **Architecture constraint:** All changes go into `fstt.py` (single-file app, ~2800 lines) plus config files. Redux-style state management; Effects own async I/O; Services contain domain logic.
 
 ## Current Position
 
-Phase: 01 (vad-backends-and-segmentation) — EXECUTING
-Plan: 3 of 3
+Phase: null — EXECUTING
+Plan: 1 of ?
 
 ## Performance Metrics
 

@@ -140,3 +140,21 @@ Task 2 is a `checkpoint:human-verify` gate requiring manual end-to-end testing:
 - commit a2415c5: FOUND
 - class ResilientVadBackend: FOUND
 - def _on_segment_ready: FOUND
+
+## Post-Checkpoint Fixes (2026-04-20)
+
+Manual verification revealed two issues fixed before re-test:
+
+**1. EndpointDetector O(n^2) -> O(1) (commit 5670ed3)**
+- Problem: feed_audio() ran VAD on full accumulated buffer every 64ms chunk (3795 calls for 243s audio, growing buffer per call). Caused real-time pipeline to fall behind, "window shape cannot be larger than input array shape" errors when chunks pile up.
+- Fix: Added vad_interval_s, vad_window_s, min_vad_buffer_s constructor params. Production uses sliding 5s VAD window + 0.5s throttle + 1s min buffer. Each call now constant-time. Tests use defaults (full buffer, no throttle) to test FSM logic.
+- Validation: Energy VAD pipeline processes 243s audio in 0.77s (315x real-time), 12 segments, 100.1% coverage.
+
+**2. ResilientVadBackend permanent fallback (commit 5670ed3)**
+- Problem: On Silero detect() failure, retry path called SileroVadBackend(config) which calls onnx_asr.load_vad('silero') which may hang on HuggingFace network access. Hang blocks sounddevice callback thread -> audio chunks lost -> "parts not recognized" symptom.
+- Fix: On first detect() failure, permanently switch to EnergyVadBackend. No Silero reinit attempt in callback thread. Updated 3 ResilientVadBackend tests to match new behavior.
+
+**3. Offline test tool (commit 40a0645)**
+- tools/test_pipeline_offline.py — feeds research-long-asr/recording-long.wav through EndpointDetector chunk by chunk. Used to validate the perf/safety fixes against the canonical 243s test recording.
+
+**Re-verification (2026-04-20):** Test 1 (legacy), Test 2 (streaming short), Test 3 (long recording) all PASS. 98/98 tests pass.

@@ -87,7 +87,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. VAD Backends and Segmentation | 3/3 | Complete   | 2026-03-22 |
+| 1. VAD Backends and Segmentation | 3/3 | Complete    | 2026-05-06 |
 | 2. Streaming Session and Transcript Assembly | 0/? | Not started | - |
 | 3. Multi-Model Support | 0/? | Not started | - |
 | 4. Per-Model Replacement Dictionaries | 0/? | Not started | - |
