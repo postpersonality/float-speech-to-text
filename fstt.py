@@ -21,6 +21,8 @@ import subprocess
 import shutil
 import shlex
 import pathlib
+import datetime
+import random
 import httpx
 import gi
 from dotenv import load_dotenv
@@ -1415,6 +1417,13 @@ class AppSettings:
     VAD_SPEECH_PAD_MS = get_env_int("FSTT_VAD_SPEECH_PAD_MS", 200)
     VAD_ENERGY_RMS_THRESHOLD = get_env_float("FSTT_VAD_ENERGY_RMS_THRESHOLD", 0.006)
 
+    # Streaming session storage (Phase 2)
+    RECORDINGS_DIR = os.environ.get("FSTT_RECORDINGS_DIR", "./recordings")
+    RECORDINGS_KEEP_LAST = get_env_int("FSTT_RECORDINGS_KEEP_LAST", 10)
+    ASR_MAX_ATTEMPTS = get_env_int("FSTT_ASR_MAX_ATTEMPTS", 2)
+    ASR_RETRY_REINIT_MODEL = get_env_bool("FSTT_ASR_RETRY_REINIT_MODEL", False)
+    DEDUP_WINDOW_WORDS = get_env_int("FSTT_DEDUP_WINDOW_WORDS", 15)
+
 
 class PasteRulesConfig:
     """Настройки правил вставки текста для разных приложений"""
@@ -2024,6 +2033,78 @@ class EndpointDetector:
             else:
                 # No previous segment — emit as-is
                 self._emit_segment("stop", keep_overlap=False)
+
+
+# ============================================================================
+# STREAMING SESSION
+# ============================================================================
+
+
+class StreamingSession:
+    """Per-recording session paths and lifecycle.
+
+    Holds the session id, the on-disk session directory, and helpers to
+    derive segment WAV paths. Cleanup of old sessions is implemented as a
+    static method so it can be invoked at recording start before any
+    session instance exists for the new recording.
+    """
+
+    def __init__(self, recordings_dir: str, session_id: str):
+        self.session_id = session_id
+        self.session_dir = os.path.join(recordings_dir, session_id)
+        self.jsonl_path = os.path.join(self.session_dir, "transcript.jsonl")
+        self.final_path = os.path.join(self.session_dir, "final.txt")
+
+    @staticmethod
+    def make_session_id() -> str:
+        """UTC timestamp + 4-char hex suffix, e.g. 20260507-143022-a3f7."""
+        ts = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        suffix = "%04x" % random.randint(0, 0xFFFF)
+        return f"{ts}-{suffix}"
+
+    def create_dirs(self) -> None:
+        """Create the per-session directory; idempotent."""
+        os.makedirs(self.session_dir, exist_ok=True)
+
+    def seg_wav_path(self, index: int) -> str:
+        """Path for segment WAV with zero-padded index (3 digits)."""
+        return os.path.join(self.session_dir, f"seg-{index:03d}.wav")
+
+    @staticmethod
+    def cleanup_old_sessions(recordings_dir: str, keep_last: int) -> None:
+        """Delete all but the keep_last most recently mtime-modified subdirs.
+
+        Operates only on subdirectories (regular files are ignored). Errors
+        on individual deletions are logged and do not stop the loop. A
+        missing recordings_dir is treated as a no-op. The function never
+        raises.
+        """
+        try:
+            if not os.path.isdir(recordings_dir):
+                return
+            dirs = [d for d in os.scandir(recordings_dir) if d.is_dir()]
+            dirs.sort(key=lambda d: d.stat().st_mtime)
+            to_delete = dirs[:-keep_last] if keep_last > 0 else list(dirs)
+            if keep_last > 0 and len(dirs) <= keep_last:
+                to_delete = []
+            for d in to_delete:
+                try:
+                    shutil.rmtree(d.path)
+                    log(f"Cleaned up old session: {d.name}")
+                except Exception as e:
+                    log(f"Failed to delete {d.path}: {e}")
+        except Exception as e:
+            log(f"Session cleanup error: {e}")
+
+
+class TranscriptAssembler:
+    """Placeholder; full implementation lands in Plan 02-01 Task 2."""
+
+    def __init__(self, dedup_window_words: int = 15):
+        self._window = dedup_window_words
+
+    def assemble(self, jsonl_path: str) -> str:
+        raise NotImplementedError("TranscriptAssembler.assemble not yet implemented")
 
 
 # ============================================================================
