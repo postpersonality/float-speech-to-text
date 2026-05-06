@@ -5,8 +5,12 @@ import os
 import json
 import tempfile
 import time
+import threading
+import wave
 import datetime
 import re
+
+import numpy as np
 
 # Mock external deps before fstt import (same pattern as test_vad_segmentation.py)
 gi = MagicMock()
@@ -26,7 +30,7 @@ sys.modules["httpx"] = MagicMock()
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import fstt as _fstt_module
-from fstt import StreamingSession, TranscriptAssembler, AppSettings
+from fstt import StreamingSession, TranscriptAssembler, AppSettings, SegmentReady, StreamingAsrWorker
 
 
 class TestStreamingSession(unittest.TestCase):
@@ -327,6 +331,346 @@ class TestTranscriptAssembler(unittest.TestCase):
         ])
         result = TranscriptAssembler().assemble(path)
         self.assertEqual(result, "[!! сегмент 0 не распознан, ~4с утрачено] beta")
+
+
+class TestStreamingAsrWorker(unittest.TestCase):
+    """Unit tests for StreamingAsrWorker (Phase 2 Plan 2)."""
+
+    SAMPLE_RATE = 16000
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        sid = "20260507-test-0001"
+        self.session = StreamingSession(self.tmpdir.name, sid)
+        self.session.create_dirs()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_seg(self, idx, samples=8000, reason="silence"):
+        audio = np.zeros(samples, dtype=np.int16).tobytes()
+        return SegmentReady(
+            audio_data=audio,
+            duration_s=samples / float(self.SAMPLE_RATE),
+            close_reason=reason,
+            segment_index=idx,
+        )
+
+    def _read_jsonl(self):
+        if not os.path.isfile(self.session.jsonl_path):
+            return []
+        with open(self.session.jsonl_path, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def _make_worker(self, model, **kwargs):
+        kwargs.setdefault("sample_rate", self.SAMPLE_RATE)
+        kwargs.setdefault("max_attempts", 2)
+        kwargs.setdefault("is_session_active", lambda sid: True)
+        return StreamingAsrWorker(model=model, session=self.session, **kwargs)
+
+    def test_enqueue_does_not_block(self):
+        """enqueue returns immediately even if recognize is blocked on the worker thread."""
+        release = threading.Event()
+        seen = threading.Event()
+
+        def slow_recognize(_path):
+            seen.set()
+            release.wait(timeout=2.0)
+            return "ok"
+
+        model = MagicMock()
+        model.recognize.side_effect = slow_recognize
+        worker = self._make_worker(model)
+        try:
+            seg = self._make_seg(0)
+            t0 = time.monotonic()
+            worker.enqueue(seg)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.05, f"enqueue blocked for {elapsed:.3f}s")
+            # Wait until worker actually started processing (so it's truly running on another thread).
+            self.assertTrue(seen.wait(timeout=2.0))
+        finally:
+            release.set()
+            worker.drain()
+            worker.stop()
+
+    def test_jsonl_record_written_after_recognize(self):
+        model = MagicMock()
+        model.recognize.return_value = "hello world"
+        worker = self._make_worker(model)
+        seg = SegmentReady(
+            audio_data=np.zeros(40000, dtype=np.int16).tobytes(),
+            duration_s=2.5,
+            close_reason="soft_max",
+            segment_index=3,
+        )
+        worker.enqueue(seg)
+        worker.drain()
+        worker.stop()
+
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["type"], "segment")
+        self.assertEqual(rec["index"], 3)
+        self.assertEqual(rec["text"], "hello world")
+        self.assertEqual(rec["close_reason"], "soft_max")
+        self.assertEqual(rec["duration_s"], 2.5)
+        self.assertEqual(rec["wav"], "seg-003.wav")
+        self.assertEqual(rec["attempts"], 1)
+        self.assertIsInstance(rec["timestamp"], str)
+        self.assertGreater(len(rec["timestamp"]), 0)
+
+    def test_seg_wav_written_before_recognize(self):
+        wav_path_holder = {"path": None, "exists_at_call": None}
+
+        def check_recognize(path):
+            wav_path_holder["path"] = path
+            wav_path_holder["exists_at_call"] = os.path.isfile(path)
+            return "ok"
+
+        model = MagicMock()
+        model.recognize.side_effect = check_recognize
+        worker = self._make_worker(model)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        self.assertTrue(wav_path_holder["exists_at_call"])
+        self.assertTrue(os.path.isfile(self.session.seg_wav_path(0)))
+        self.assertEqual(model.recognize.call_count, 1)
+
+    def test_seg_wav_int16_format(self):
+        model = MagicMock()
+        model.recognize.return_value = "ok"
+        worker = self._make_worker(model)
+        seg = SegmentReady(
+            audio_data=np.zeros(self.SAMPLE_RATE, dtype=np.int16).tobytes(),
+            duration_s=1.0,
+            close_reason="silence",
+            segment_index=0,
+        )
+        worker.enqueue(seg)
+        worker.drain()
+        worker.stop()
+
+        wav_path = self.session.seg_wav_path(0)
+        self.assertTrue(os.path.isfile(wav_path))
+        with wave.open(wav_path, "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), self.SAMPLE_RATE)
+            self.assertEqual(wf.getnframes(), self.SAMPLE_RATE)
+
+    def test_recognize_called_with_wav_path(self):
+        model = MagicMock()
+        model.recognize.return_value = "ok"
+        worker = self._make_worker(model)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        expected = self.session.seg_wav_path(0)
+        model.recognize.assert_called_once_with(expected)
+
+    def test_jsonl_one_line_per_segment(self):
+        model = MagicMock()
+        model.recognize.side_effect = ["a", "b", "c"]
+        worker = self._make_worker(model)
+        for i in range(3):
+            worker.enqueue(self._make_seg(i))
+        worker.drain()
+        worker.stop()
+
+        with open(self.session.jsonl_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        lines = [ln for ln in content.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+        records = [json.loads(ln) for ln in lines]
+        self.assertEqual([r["index"] for r in records], [0, 1, 2])
+        for r in records:
+            self.assertEqual(r["type"], "segment")
+
+    def test_jsonl_in_flight_visibility(self):
+        model = MagicMock()
+        model.recognize.return_value = "fast"
+        worker = self._make_worker(model)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()  # blocks until task_done; record must be on disk by now
+        records = self._read_jsonl()
+        worker.stop()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["index"], 0)
+
+    def test_retry_succeeds_on_second_attempt(self):
+        model = MagicMock()
+        model.recognize.side_effect = [RuntimeError("boom"), "hello"]
+        worker = self._make_worker(model, max_attempts=2)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["type"], "segment")
+        self.assertEqual(rec["text"], "hello")
+        self.assertEqual(rec["attempts"], 2)
+
+    def test_retry_exhausted_writes_error_record(self):
+        model = MagicMock()
+        model.recognize.side_effect = [
+            RuntimeError("crash"),
+            RuntimeError("crash again"),
+        ]
+        worker = self._make_worker(model, max_attempts=2)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["type"], "error")
+        self.assertEqual(rec["index"], 0)
+        self.assertEqual(rec["exception_type"], "RuntimeError")
+        self.assertIn("crash again", rec["reason"])
+        self.assertEqual(rec["attempts"], 2)
+
+    def test_max_attempts_one_no_retry(self):
+        model = MagicMock()
+        model.recognize.side_effect = [RuntimeError("once")]
+        worker = self._make_worker(model, max_attempts=1)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["type"], "error")
+        self.assertEqual(rec["attempts"], 1)
+        self.assertEqual(model.recognize.call_count, 1)
+
+    def test_reinit_model_on_retry_invokes_factory(self):
+        first_model = MagicMock()
+        first_model.recognize.side_effect = RuntimeError("first failed")
+
+        second_model = MagicMock()
+        second_model.recognize.return_value = "ok"
+
+        factory_calls = {"n": 0}
+
+        def factory():
+            factory_calls["n"] += 1
+            return second_model
+
+        worker = self._make_worker(
+            first_model,
+            max_attempts=2,
+            reinit_model_on_retry=True,
+            model_factory=factory,
+        )
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        self.assertEqual(factory_calls["n"], 1)
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["type"], "segment")
+        self.assertEqual(rec["text"], "ok")
+        self.assertEqual(rec["attempts"], 2)
+
+    def test_session_guard_drops_stale_writes(self):
+        model = MagicMock()
+        model.recognize.return_value = "stale"
+        worker = self._make_worker(model, is_session_active=lambda sid: False)
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        # transcript.jsonl must either not exist or be empty.
+        if os.path.isfile(self.session.jsonl_path):
+            with open(self.session.jsonl_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "")
+
+    def test_session_guard_uses_captured_session_id(self):
+        captured_sid = self.session.session_id
+        active = {"on": True}
+        seen_sids: list = []
+
+        def guard(sid):
+            seen_sids.append(sid)
+            return active["on"] and sid == captured_sid
+
+        model = MagicMock()
+        model.recognize.return_value = "ok"
+        worker = self._make_worker(model, is_session_active=guard)
+
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        self.assertEqual(len(self._read_jsonl()), 1)
+
+        active["on"] = False
+        worker.enqueue(self._make_seg(1))
+        worker.drain()
+        worker.stop()
+
+        # Second segment must have been dropped.
+        self.assertEqual(len(self._read_jsonl()), 1)
+        self.assertTrue(all(s == captured_sid for s in seen_sids))
+
+    def test_drain_waits_for_inflight(self):
+        release = threading.Event()
+
+        def slow_recognize(_path):
+            # Hold for ~0.2s, then return.
+            release.wait(timeout=2.0)
+            return "done"
+
+        model = MagicMock()
+        model.recognize.side_effect = slow_recognize
+        worker = self._make_worker(model)
+        worker.enqueue(self._make_seg(0))
+
+        # Schedule release after a delay; drain must wait until then.
+        threading.Timer(0.2, release.set).start()
+        t0 = time.monotonic()
+        worker.drain()
+        elapsed = time.monotonic() - t0
+        records = self._read_jsonl()
+        worker.stop()
+
+        self.assertGreaterEqual(elapsed, 0.15)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["text"], "done")
+
+    def test_stop_after_drain_terminates_thread(self):
+        model = MagicMock()
+        model.recognize.return_value = "ok"
+        worker = self._make_worker(model)
+        worker.enqueue(self._make_seg(0))
+        worker.enqueue(self._make_seg(1))
+        worker.drain()
+        worker.stop()
+        # _thread is private but accessible for assertion.
+        self.assertFalse(worker._thread.is_alive())
+
+    def test_task_done_called_even_on_exception(self):
+        model = MagicMock()
+        model.recognize.side_effect = RuntimeError("always fails")
+        worker = self._make_worker(model, max_attempts=1)
+        for i in range(3):
+            worker.enqueue(self._make_seg(i))
+        worker.drain()  # MUST return — would hang if task_done was skipped
+        worker.stop()
+
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 3)
+        for r in records:
+            self.assertEqual(r["type"], "error")
 
 
 if __name__ == "__main__":
