@@ -3,13 +3,13 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: unknown
-stopped_at: Completed 02-02-PLAN.md (StreamingAsrWorker). 153 tests passing.
-last_updated: "2026-05-06T21:52:07.106Z"
+stopped_at: Completed 02-03-PLAN.md (SpeechService streaming integration). 159 tests passing.
+last_updated: "2026-05-06T22:01:06.641Z"
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 7
-  completed_plans: 5
+  completed_plans: 6
 ---
 
 # Project State: Float Speech-to-Text — Streaming ASR Milestone
@@ -25,7 +25,7 @@ progress:
 ## Current Position
 
 Phase: 02 (streaming-session-and-transcript-assembly) — EXECUTING
-Plan: 3 of 4 (next: 02-03-PLAN.md — SpeechService streaming integration)
+Plan: 4 of 4 (next: 02-04-PLAN.md — offline test tool / end-to-end validation on 243s recording)
 
 ## Performance Metrics
 
@@ -40,6 +40,7 @@ Plan: 3 of 4 (next: 02-03-PLAN.md — SpeechService streaming integration)
 | Phase 01-vad-backends-and-segmentation P03 | 4min | 1 tasks | 2 files |
 | Phase 02-streaming-session-and-transcript-assembly P01 | 3min | 2 tasks | 2 files |
 | Phase 02-streaming-session-and-transcript-assembly P02 | 3min | 1 tasks | 2 files |
+| Phase 02-streaming-session-and-transcript-assembly P03 | 4min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -69,6 +70,9 @@ Plan: 3 of 4 (next: 02-03-PLAN.md — SpeechService streaming integration)
 | Worker task_done() in finally clause | drain() must never hang; an exception in _process must not strand a queue item |
 | WAV written before FIRST recognize attempt only; retries reuse on-disk WAV | Avoids redundant I/O between attempts; enables manual debugging of segments that failed all retries |
 | All ASR exceptions are retryable (no exception classification) | Matches CONTEXT.md decision; simpler contract; max_attempts=2 default already bounds the retry cost |
+| SpeechService streaming start order locked | cleanup -> session+dirs -> active_session_id -> ASR model preload -> worker spawn -> EndpointDetector — first SegmentReady can never reach a missing worker |
+| SpeechService streaming stop order: flush_stop -> drain -> stop -> assemble -> deactivate -> write final.txt | Deactivation between assemble and write ensures the assembler reads the just-written JSONL while any future stragglers are dropped by the guard |
+| is_session_active wired as closure (lambda sid, self=self: sid == self._active_session_id) | Reads SpeechService state at call time, not a snapshot, so deactivation in stop_and_recognize invalidates the guard immediately |
 
 ### Critical Pitfalls (from research)
 
@@ -91,9 +95,9 @@ None.
 
 ## Session Continuity
 
-**Last session:** 2026-05-06T21:52:07.102Z
-**Stopped at:** Completed 02-02-PLAN.md (StreamingAsrWorker). 153 tests passing.
-**Next action:** `/gsd:execute-plan 02 03` to execute Plan 02-03 (SpeechService streaming integration: wire StreamingAsrWorker into SpeechService.start/stop_and_recognize).
+**Last session:** 2026-05-06T22:01:06.639Z
+**Stopped at:** Completed 02-03-PLAN.md (SpeechService streaming integration). 159 tests passing.
+**Next action:** `/gsd:execute-plan 02 04` to execute Plan 02-04 (offline test tool / end-to-end validation on the canonical 243s recording).
 
 ### Research Flags
 
@@ -108,4 +112,4 @@ None.
 
 ---
 *State initialized: 2026-03-21*
-*Last updated: 2026-05-07 after Plan 02-02 execution*
+*Last updated: 2026-05-07 after Plan 02-03 execution*

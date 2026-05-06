@@ -42,12 +42,12 @@ Plans:
   3. Segments are recognized in parallel while recording continues — the ASR worker does not block audio capture.
   4. During recording, a file on disk is updated incrementally with partial transcript text that the user can read with `tail -f`.
   5. Each recording session writes its artifacts to `./recordings/<session_id>/` (path overridable via env); on starting a new recording, only the most recent N sessions are retained (default 10, configurable).
-**Plans:** 2/4 plans executed
+**Plans:** 3/4 plans executed
 
 Plans:
 - [x] 02-01-PLAN.md — StreamingSession + TranscriptAssembler (TDD, pure-logic) (completed 2026-05-07)
 - [x] 02-02-PLAN.md — StreamingAsrWorker background thread + queue + JSONL + retry + session-id guard (TDD) (completed 2026-05-07)
-- [ ] 02-03-PLAN.md — Wire StreamingSession + StreamingAsrWorker + TranscriptAssembler into SpeechService
+- [x] 02-03-PLAN.md — Wire StreamingSession + StreamingAsrWorker + TranscriptAssembler into SpeechService (completed 2026-05-07)
 - [ ] 02-04-PLAN.md — Offline end-to-end test tool + human verification checkpoint
 
 ### Phase 3: Multi-Model Support
@@ -95,7 +95,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. VAD Backends and Segmentation | 3/3 | Complete    | 2026-05-06 |
-| 2. Streaming Session and Transcript Assembly | 2/4 | In Progress|  |
+| 2. Streaming Session and Transcript Assembly | 3/4 | In Progress|  |
 | 3. Multi-Model Support | 0/? | Not started | - |
 | 4. Per-Model Replacement Dictionaries | 0/? | Not started | - |
 | 5. Smart Paste | 0/? | Not started | - |
@@ -103,4 +103,4 @@ Plans:
 
 ---
 *Roadmap created: 2026-03-21*
-*Last updated: 2026-05-07 after Plan 02-02 execution*
+*Last updated: 2026-05-07 after Plan 02-03 execution*
