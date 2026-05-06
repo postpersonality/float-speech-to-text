@@ -13,6 +13,7 @@ import numpy as np
 import sounddevice as sd
 import onnx_asr
 import threading
+import queue
 import onnxruntime as ort
 import signal
 import json
@@ -2160,6 +2161,168 @@ class TranscriptAssembler:
     @staticmethod
     def _norm(tokens: list[str]) -> list[str]:
         return [t.lower().rstrip(".,!?;:").strip() for t in tokens]
+
+
+class StreamingAsrWorker:
+    """Background ASR worker. Single thread, FIFO queue, atomic JSONL appends.
+
+    Captures session_id at construction; consults is_session_active(sid)
+    before every disk write so stale results from a previous recording
+    cannot bleed into a newer session's files.
+    """
+
+    _SENTINEL = object()
+
+    def __init__(
+        self,
+        model,
+        session: "StreamingSession",
+        sample_rate: int,
+        max_attempts: int = 2,
+        reinit_model_on_retry: bool = False,
+        is_session_active: Optional[Callable[[str], bool]] = None,
+        model_factory: Optional[Callable[[], object]] = None,
+    ):
+        self._model = model
+        self._session = session
+        self._session_id = session.session_id
+        self._sample_rate = int(sample_rate)
+        self._max_attempts = max(1, int(max_attempts))
+        self._reinit_model = bool(reinit_model_on_retry)
+        self._is_session_active = is_session_active or (lambda sid: True)
+        self._model_factory = model_factory
+        self._queue: "queue.Queue" = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"StreamingAsrWorker-{self._session_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def enqueue(self, seg: SegmentReady) -> None:
+        """Called from the audio callback thread; returns immediately."""
+        self._queue.put(seg)
+
+    def drain(self) -> None:
+        """Block until every enqueued segment has been processed."""
+        self._queue.join()
+
+    def stop(self) -> None:
+        """Send sentinel and wait for the worker thread to terminate."""
+        self._queue.put(self._SENTINEL)
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is self._SENTINEL:
+                    return
+                self._process(item)
+            except Exception as e:
+                log(f"StreamingAsrWorker unexpected error: {e}")
+            finally:
+                self._queue.task_done()
+
+    def _process(self, seg: SegmentReady) -> None:
+        wav_path = self._session.seg_wav_path(seg.segment_index)
+        try:
+            self._write_seg_wav(wav_path, seg.audio_data)
+        except Exception as e:
+            log(f"Worker WAV write failed for seg {seg.segment_index}: {e}")
+            self._append_record(self._make_error_record(
+                seg, attempts=0,
+                exc_type=type(e).__name__, reason=str(e)))
+            return
+
+        last_exc: Optional[BaseException] = None
+        attempts = 0
+        for attempt in range(1, self._max_attempts + 1):
+            attempts = attempt
+            try:
+                text = self._model.recognize(wav_path)
+                self._append_record(self._make_segment_record(
+                    seg, text=text or "", attempts=attempts))
+                return
+            except Exception as e:
+                last_exc = e
+                log(
+                    f"Worker ASR attempt {attempt}/{self._max_attempts} "
+                    f"failed for seg {seg.segment_index}: "
+                    f"{type(e).__name__}: {e}"
+                )
+                if (
+                    attempt < self._max_attempts
+                    and self._reinit_model
+                    and self._model_factory is not None
+                ):
+                    try:
+                        self._model = self._model_factory()
+                    except Exception as fe:
+                        log(f"Worker model_factory failed: {fe}")
+
+        self._append_record(self._make_error_record(
+            seg,
+            attempts=attempts,
+            exc_type=type(last_exc).__name__ if last_exc else "Unknown",
+            reason=str(last_exc) if last_exc else "",
+        ))
+
+    def _write_seg_wav(self, path: str, audio_data: bytes) -> None:
+        audio_int16 = np.frombuffer(audio_data, dtype=np.int16)
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self._sample_rate)
+            wf.writeframes(audio_int16.tobytes())
+
+    def _make_segment_record(
+        self, seg: SegmentReady, text: str, attempts: int
+    ) -> dict:
+        return {
+            "type": "segment",
+            "index": seg.segment_index,
+            "text": text,
+            "close_reason": seg.close_reason,
+            "duration_s": round(seg.duration_s, 3),
+            "samples": len(seg.audio_data) // 2,
+            "wav": f"seg-{seg.segment_index:03d}.wav",
+            "attempts": attempts,
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+        }
+
+    def _make_error_record(
+        self,
+        seg: SegmentReady,
+        attempts: int,
+        exc_type: str,
+        reason: str,
+    ) -> dict:
+        return {
+            "type": "error",
+            "index": seg.segment_index,
+            "close_reason": seg.close_reason,
+            "duration_s": round(seg.duration_s, 3),
+            "samples": len(seg.audio_data) // 2,
+            "wav": f"seg-{seg.segment_index:03d}.wav",
+            "attempts": attempts,
+            "exception_type": exc_type,
+            "reason": reason,
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+        }
+
+    def _append_record(self, record: dict) -> None:
+        if not self._is_session_active(self._session_id):
+            log(
+                f"Worker dropping stale record (session {self._session_id} "
+                f"no longer active)"
+            )
+            return
+        try:
+            with open(self._session.jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as e:
+            log(f"Worker JSONL append failed: {e}")
 
 
 # ============================================================================
