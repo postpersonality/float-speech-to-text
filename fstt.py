@@ -3028,6 +3028,14 @@ class SpeechService:
         self._segments: list[SegmentReady] = []
         self._vad_config: Optional[VadConfig] = None
 
+        # Streaming session + worker (Phase 2)
+        self._session: Optional[StreamingSession] = None
+        self._asr_worker: Optional[StreamingAsrWorker] = None
+        self._active_session_id: Optional[str] = None
+        self._assembler: TranscriptAssembler = TranscriptAssembler(
+            dedup_window_words=self.config.settings.DEDUP_WINDOW_WORDS,
+        )
+
         if self.config.settings.STREAMING_ENABLED:
             self._vad_config = VadConfig(
                 end_silence_ms=self.config.settings.VAD_END_SILENCE_MS,
@@ -3095,6 +3103,40 @@ class SpeechService:
 
         if self.config.settings.STREAMING_ENABLED:
             self._segments = []
+
+            # Phase 2: per-session storage + background ASR worker
+            recordings_dir = self.config.settings.RECORDINGS_DIR
+            try:
+                StreamingSession.cleanup_old_sessions(
+                    recordings_dir, self.config.settings.RECORDINGS_KEEP_LAST,
+                )
+            except Exception as e:
+                log(f"Session cleanup error (non-fatal): {e}")
+            session_id = StreamingSession.make_session_id()
+            self._session = StreamingSession(recordings_dir, session_id)
+            self._session.create_dirs()
+            self._active_session_id = session_id
+            # Eagerly load ASR model (avoids first-segment latency on worker thread)
+            try:
+                if not self.model:
+                    self.model = onnx_asr.load_model(self.config.audio.MODEL_NAME)
+            except Exception as e:
+                log(f"⚠️  Streaming start: ASR model preload failed: {e}")
+
+            def _model_factory():
+                return onnx_asr.load_model(self.config.audio.MODEL_NAME)
+
+            self._asr_worker = StreamingAsrWorker(
+                model=self.model,
+                session=self._session,
+                sample_rate=self.config.audio.SAMPLE_RATE,
+                max_attempts=self.config.settings.ASR_MAX_ATTEMPTS,
+                reinit_model_on_retry=self.config.settings.ASR_RETRY_REINIT_MODEL,
+                is_session_active=lambda sid, self=self: sid == self._active_session_id,
+                model_factory=_model_factory,
+            )
+            log(f"Streaming session started: {session_id} -> {self._session.session_dir}")
+
             self._endpoint_detector = EndpointDetector(
                 vad=self._vad_backend,
                 config=self._vad_config,
@@ -3151,7 +3193,7 @@ class SpeechService:
             # Распознаём речь
             return self._recognize(use_alt_model=use_alt_model)
         else:
-            # Streaming path: flush EndpointDetector, then recognize all segments
+            # Streaming path (Phase 2): drain worker, finalize from JSONL, paste assembled text.
             with self._stream_lock:
                 self.is_recording = False
 
@@ -3159,37 +3201,63 @@ class SpeechService:
                 self._endpoint_detector.flush_stop()
                 self._endpoint_detector = None
 
-            if not self._segments:
-                log("❌ Нет сегментов для распознавания")
+            worker = self._asr_worker
+            session = self._session
+            if worker is None or session is None:
+                log("❌ Streaming stop called without an active session/worker")
                 return None
 
-            log(f"Streaming: {len(self._segments)} segment(s) ready for recognition")
+            # Drain queue and shut down the worker thread cleanly.
+            worker.drain()
+            worker.stop()
+            self._asr_worker = None
 
-            # For Phase 1: recognize all segments sequentially on Stop
-            # Phase 2 will add parallel recognition
-            results = []
-            for seg in self._segments:
-                audio_int16 = np.frombuffer(seg.audio_data, dtype=np.int16)
-                self._save_wav(audio_int16)
-                text = self._recognize(use_alt_model=use_alt_model)
-                if text:
-                    results.append(text)
-                log(f"Segment {seg.segment_index}: {text}")
+            # Finalize: assemble JSONL into final.txt, then deactivate the session id
+            # so any stragglers (there should be none after drain+stop) are dropped.
+            try:
+                text = self._assembler.assemble(session.jsonl_path)
+            except Exception as e:
+                log(f"❌ TranscriptAssembler failed: {e}")
+                text = None
 
-            self._segments = []
-            return " ".join(results) if results else None
+            # Deactivate the session-id guard AFTER assembling so the assembler reads
+            # the file the worker just wrote, but before any future delayed callback fires.
+            self._active_session_id = None
+
+            if text is None or not text.strip():
+                log("❌ Empty transcript after assembly")
+                self._session = None
+                return None
+
+            # Persist final.txt next to transcript.jsonl
+            try:
+                with open(session.final_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except Exception as e:
+                log(f"⚠️  Failed to write final.txt: {e}")
+
+            log(f"Streaming session {session.session_id} finalized: "
+                f"{len(text)} chars, {len(text.split())} words")
+
+            self._session = None
+            return text
 
     def _on_segment_ready(self, audio_data: bytes, duration_s: float,
                           close_reason: str, segment_index: int) -> None:
-        """Callback from EndpointDetector when a segment boundary is detected."""
+        """Callback from EndpointDetector — enqueue segment to background ASR worker."""
         segment = SegmentReady(
             audio_data=audio_data,
             duration_s=duration_s,
             close_reason=close_reason,
             segment_index=segment_index,
         )
-        self._segments.append(segment)
-        log(f"Segment {segment_index} ready: {duration_s:.1f}s ({close_reason})")
+        worker = self._asr_worker
+        if worker is None:
+            # Streaming disabled mid-flight or already stopped — drop, do not crash.
+            log(f"Segment {segment_index} dropped: no active worker")
+            return
+        worker.enqueue(segment)
+        log(f"Segment {segment_index} enqueued: {duration_s:.1f}s ({close_reason})")
 
     def _save_wav(self, audio_data):
         """Сохраняет аудио данные в WAV файл"""

@@ -36,6 +36,7 @@ class _DummyAudioConfig:
 
 class _DummySettingsConfig:
     STREAMING_ENABLED = False
+    DEDUP_WINDOW_WORDS = 15
 
 
 class _DummyConfig:

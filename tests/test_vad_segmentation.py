@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import MagicMock, patch, PropertyMock
 import sys
 import os
+import json
+import tempfile
 import numpy as np
 
 # Mock external deps before fstt import (same pattern as test_paste_rules.py)
@@ -35,6 +37,9 @@ from fstt import (
     EndpointDetector,
     ResilientVadBackend,
     SpeechService,
+    StreamingSession,
+    StreamingAsrWorker,
+    TranscriptAssembler,
 )
 
 
@@ -1103,12 +1108,16 @@ class TestEndpointDetector(unittest.TestCase):
 
 
 class TestSpeechServiceStreaming(unittest.TestCase):
-    """Tests SpeechService integration with EndpointDetector behind FSTT_STREAMING_ENABLED."""
+    """Tests SpeechService integration with StreamingSession + StreamingAsrWorker + TranscriptAssembler."""
 
     def _make_config(self):
         """Create an AppConfig-like object for SpeechService."""
         from fstt import AppConfig
         return AppConfig()
+
+    def _patch_onnx_load(self):
+        """Patch fstt.onnx_asr.load_model to return a MagicMock recognizer."""
+        return patch.object(_fstt_module, "onnx_asr", MagicMock(load_model=MagicMock(return_value=MagicMock())))
 
     def test_legacy_path_unchanged_when_flag_off(self):
         """With FSTT_STREAMING_ENABLED=false, start() does NOT create _endpoint_detector."""
@@ -1121,11 +1130,18 @@ class TestSpeechServiceStreaming(unittest.TestCase):
                 detector = getattr(service, "_endpoint_detector", None)
                 self.assertIsNone(detector,
                                  "Legacy path should not create _endpoint_detector")
+                # And no Phase 2 streaming objects should exist on legacy path.
+                self.assertIsNone(getattr(service, "_session", None))
+                self.assertIsNone(getattr(service, "_asr_worker", None))
+                self.assertIsNone(getattr(service, "_active_session_id", None))
 
     def test_streaming_creates_detector_when_flag_on(self):
         """With FSTT_STREAMING_ENABLED=true, start() creates self._endpoint_detector."""
-        with patch("fstt._silero_model_available", return_value=False):
-            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
@@ -1137,8 +1153,11 @@ class TestSpeechServiceStreaming(unittest.TestCase):
 
     def test_audio_fed_to_detector(self):
         """With streaming enabled, audio chunks from recording callback reach detector.feed_audio()."""
-        with patch("fstt._silero_model_available", return_value=False):
-            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
@@ -1163,57 +1182,230 @@ class TestSpeechServiceStreaming(unittest.TestCase):
 
     def test_stop_calls_flush(self):
         """With streaming enabled, stop_and_recognize() calls detector.flush_stop()."""
-        with patch("fstt._silero_model_available", return_value=False):
-            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
 
-                # Inject a mock detector
+                # Inject mock detector + worker (replace the real worker created by start()).
                 mock_detector = MagicMock(spec=EndpointDetector)
                 service._endpoint_detector = mock_detector
-                service._segments = []
+                # Stop the real worker thread to keep the test fast and deterministic.
+                if service._asr_worker is not None:
+                    service._asr_worker.stop()
+                service._asr_worker = MagicMock(spec=StreamingAsrWorker)
 
-                result = service.stop_and_recognize()
+                service.stop_and_recognize()
 
                 mock_detector.flush_stop.assert_called_once()
 
-    def test_segments_collected_on_stop(self):
-        """After stop, accumulated SegmentReady segments are recognized and concatenated."""
-        with patch("fstt._silero_model_available", return_value=False):
-            with patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
+    def test_streaming_start_creates_session(self):
+        """start() creates a StreamingSession on disk and instantiates an ASR worker."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+                try:
+                    self.assertIsNotNone(service._session)
+                    self.assertTrue(service._session.session_dir.startswith(tmpdir))
+                    self.assertTrue(os.path.isdir(service._session.session_dir))
+                    self.assertIsNotNone(service._asr_worker)
+                    self.assertEqual(service._active_session_id, service._session.session_id)
+                finally:
+                    if service._asr_worker is not None:
+                        service._asr_worker.stop()
+
+    def test_streaming_start_calls_cleanup_with_keep_last(self):
+        """start() invokes StreamingSession.cleanup_old_sessions(recordings_dir, keep_last)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_KEEP_LAST", 7), \
+                 patch("fstt.StreamingSession.cleanup_old_sessions") as mock_cleanup, \
+                 self._patch_onnx_load():
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+                try:
+                    mock_cleanup.assert_called_once_with(tmpdir, 7)
+                finally:
+                    if service._asr_worker is not None:
+                        service._asr_worker.stop()
+
+    def test_on_segment_ready_enqueues_to_worker(self):
+        """_on_segment_ready forwards a SegmentReady to the worker via .enqueue()."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+                try:
+                    if service._asr_worker is not None:
+                        service._asr_worker.stop()
+                    mock_worker = MagicMock(spec=StreamingAsrWorker)
+                    service._asr_worker = mock_worker
+
+                    audio_int16 = np.zeros(16000, dtype=np.int16)
+                    service._on_segment_ready(
+                        audio_int16.tobytes(), 1.0, "silence", 0,
+                    )
+
+                    mock_worker.enqueue.assert_called_once()
+                    arg = mock_worker.enqueue.call_args.args[0]
+                    self.assertIsInstance(arg, SegmentReady)
+                    self.assertEqual(arg.segment_index, 0)
+                    self.assertEqual(arg.close_reason, "silence")
+                finally:
+                    pass
+
+    def test_on_segment_ready_no_worker_does_not_crash(self):
+        """A late segment after stop (worker is None) must NOT raise."""
+        with patch("fstt._silero_model_available", return_value=False), \
+             patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True):
+            config = self._make_config()
+            service = SpeechService(config)
+            # Simulate post-stop state: no active worker.
+            service._asr_worker = None
+            try:
+                service._on_segment_ready(b"", 1.0, "silence", 0)
+            except Exception as e:
+                self.fail(f"_on_segment_ready raised with no worker: {e}")
+
+    def test_stop_drains_then_stops_worker_and_assembles(self):
+        """stop_and_recognize flushes detector, drains+stops worker, assembles, writes final.txt."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
                 config = self._make_config()
                 service = SpeechService(config)
                 service.start()
 
-                # Inject mock detector and pre-collected segments
+                # Stop the real worker thread, replace with mocks.
+                if service._asr_worker is not None:
+                    service._asr_worker.stop()
+                mock_worker = MagicMock(spec=StreamingAsrWorker)
                 mock_detector = MagicMock(spec=EndpointDetector)
+                service._asr_worker = mock_worker
                 service._endpoint_detector = mock_detector
 
-                # Create dummy segment bytes
-                audio_int16 = np.zeros(16000, dtype=np.int16)
-                seg1 = SegmentReady(
-                    audio_data=audio_int16.tobytes(),
-                    duration_s=1.0,
-                    close_reason="silence",
-                    segment_index=0,
-                )
-                seg2 = SegmentReady(
-                    audio_data=audio_int16.tobytes(),
-                    duration_s=1.0,
-                    close_reason="stop",
-                    segment_index=1,
-                )
-                service._segments = [seg1, seg2]
+                # Pre-populate JSONL with one segment record.
+                rec = {
+                    "type": "segment",
+                    "index": 0,
+                    "text": "hello world",
+                    "close_reason": "stop",
+                    "duration_s": 1.0,
+                    "samples": 16000,
+                    "wav": "seg-000.wav",
+                    "attempts": 1,
+                    "timestamp": "t",
+                }
+                with open(service._session.jsonl_path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
 
-                with patch.object(service, "_recognize", return_value="hello") as mock_rec:
-                    with patch.object(service, "_save_wav"):
-                        result = service.stop_and_recognize()
+                final_path_before = service._session.final_path
 
-                # Both segments should be recognized
-                self.assertEqual(mock_rec.call_count, 2)
-                # Results joined
-                self.assertEqual(result, "hello hello")
+                result = service.stop_and_recognize()
+
+                # Call order: flush_stop -> drain -> stop.
+                mock_detector.flush_stop.assert_called_once()
+                mock_worker.drain.assert_called_once()
+                mock_worker.stop.assert_called_once()
+                # drain() must be called before stop().
+                drain_index = next(
+                    i for i, c in enumerate(mock_worker.mock_calls)
+                    if c[0] == "drain"
+                )
+                stop_index = next(
+                    i for i, c in enumerate(mock_worker.mock_calls)
+                    if c[0] == "stop"
+                )
+                self.assertLess(drain_index, stop_index,
+                                "drain() must precede stop()")
+
+                self.assertEqual(result, "hello world")
+                self.assertTrue(os.path.isfile(final_path_before))
+                with open(final_path_before, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "hello world")
+
+    def test_stop_returns_none_when_jsonl_empty(self):
+        """An empty JSONL produces an empty assembled text — stop returns None."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+
+                if service._asr_worker is not None:
+                    service._asr_worker.stop()
+                mock_worker = MagicMock(spec=StreamingAsrWorker)
+                mock_detector = MagicMock(spec=EndpointDetector)
+                service._asr_worker = mock_worker
+                service._endpoint_detector = mock_detector
+
+                # Touch an empty JSONL file.
+                with open(service._session.jsonl_path, "w", encoding="utf-8") as f:
+                    pass
+
+                result = service.stop_and_recognize()
+                self.assertIsNone(result)
+
+    def test_session_active_guard_returns_false_after_stop(self):
+        """The is_session_active closure tracks SpeechService._active_session_id, not a snapshot."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("fstt._silero_model_available", return_value=False), \
+                 patch.object(_fstt_module.AppSettings, "STREAMING_ENABLED", True), \
+                 patch.object(_fstt_module.AppSettings, "RECORDINGS_DIR", tmpdir), \
+                 self._patch_onnx_load():
+                config = self._make_config()
+                service = SpeechService(config)
+                service.start()
+
+                sid = service._session.session_id
+                guard = service._asr_worker._is_session_active
+                self.assertTrue(guard(sid),
+                                "Session guard should return True while active")
+
+                # Pre-populate JSONL so stop_and_recognize completes cleanly.
+                rec = {
+                    "type": "segment",
+                    "index": 0,
+                    "text": "ok",
+                    "close_reason": "stop",
+                    "duration_s": 1.0,
+                    "samples": 16000,
+                    "wav": "seg-000.wav",
+                    "attempts": 1,
+                    "timestamp": "t",
+                }
+                with open(service._session.jsonl_path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+
+                # Replace endpoint detector with a mock to avoid flush side effects.
+                service._endpoint_detector = MagicMock(spec=EndpointDetector)
+
+                service.stop_and_recognize()
+
+                self.assertFalse(guard(sid),
+                                 "Session guard must return False after stop_and_recognize "
+                                 "deactivates _active_session_id")
 
 
 class TestSileroRuntimeRecovery(unittest.TestCase):
