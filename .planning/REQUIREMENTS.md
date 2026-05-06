@@ -11,9 +11,10 @@
 - [x] **SASR-02**: Minimum segment duration (~10s) enforced to prevent quality degradation
 - [x] **SASR-03**: Maximum segment duration (30s) enforced to prevent ONNXRuntime crash
 - [ ] **SASR-04**: Segments are recognized in parallel while recording continues
-- [ ] **SASR-05**: Transcript assembler merges segments with overlap dedup (no duplicate words at boundaries)
+- [x] **SASR-05**: Transcript assembler merges segments with overlap dedup (no duplicate words at boundaries)
 - [x] **SASR-06**: Feature flag `FSTT_STREAMING_ENABLED` gates streaming path (off by default); legacy path unchanged when off
 - [ ] **SASR-07**: Intermediate recognition results written to file during recording (user can tail -f)
+- [x] **SASR-08**: Per-recording session artifacts (audio segments, raw ASR results) stored in a dedicated directory; old sessions are auto-cleaned, retaining only the N most recent (default 10, configurable)
 
 ### Multi-Model Support
 
@@ -57,8 +58,9 @@
 | SASR-03 | Phase 1 | Complete |
 | SASR-06 | Phase 1 | Complete |
 | SASR-04 | Phase 2 | Pending |
-| SASR-05 | Phase 2 | Pending |
+| SASR-05 | Phase 2 | Complete |
 | SASR-07 | Phase 2 | Pending |
+| SASR-08 | Phase 2 | Complete |
 | MODL-01 | Phase 3 | Pending |
 | MODL-02 | Phase 3 | Pending |
 | MODL-03 | Phase 4 | Pending |

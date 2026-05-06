@@ -35,13 +35,20 @@ Plans:
 ### Phase 2: Streaming Session and Transcript Assembly
 **Goal**: A long recording (2+ minutes) produces a single correctly ordered transcript with no duplicate words at segment boundaries, and partial results are written to a file the user can monitor during recording.
 **Depends on**: Phase 1
-**Requirements**: SASR-04, SASR-05, SASR-07
+**Requirements**: SASR-04, SASR-05, SASR-07, SASR-08
 **Success Criteria** (what must be TRUE):
   1. A 4-minute recording with `FSTT_STREAMING_ENABLED=true` completes without an ONNXRuntime crash and produces a coherent transcript pasted into the active app.
   2. Words that appear at the end of segment N and the start of segment N+1 appear only once in the final transcript.
   3. Segments are recognized in parallel while recording continues — the ASR worker does not block audio capture.
   4. During recording, a file on disk is updated incrementally with partial transcript text that the user can read with `tail -f`.
-**Plans**: TBD
+  5. Each recording session writes its artifacts to `./recordings/<session_id>/` (path overridable via env); on starting a new recording, only the most recent N sessions are retained (default 10, configurable).
+**Plans:** 1/4 plans executed
+
+Plans:
+- [x] 02-01-PLAN.md — StreamingSession + TranscriptAssembler (TDD, pure-logic) (completed 2026-05-07)
+- [ ] 02-02-PLAN.md — StreamingAsrWorker background thread + queue + JSONL + retry + session-id guard (TDD)
+- [ ] 02-03-PLAN.md — Wire StreamingSession + StreamingAsrWorker + TranscriptAssembler into SpeechService
+- [ ] 02-04-PLAN.md — Offline end-to-end test tool + human verification checkpoint
 
 ### Phase 3: Multi-Model Support
 **Goal**: Users can select T-one or gigaam-ctc-with-lm as their ASR model via env config, working in both legacy and streaming paths.
@@ -88,7 +95,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. VAD Backends and Segmentation | 3/3 | Complete    | 2026-05-06 |
-| 2. Streaming Session and Transcript Assembly | 0/? | Not started | - |
+| 2. Streaming Session and Transcript Assembly | 1/4 | In Progress|  |
 | 3. Multi-Model Support | 0/? | Not started | - |
 | 4. Per-Model Replacement Dictionaries | 0/? | Not started | - |
 | 5. Smart Paste | 0/? | Not started | - |
@@ -96,4 +103,4 @@ Plans:
 
 ---
 *Roadmap created: 2026-03-21*
-*Last updated: 2026-03-22 after Phase 1 planning*
+*Last updated: 2026-05-07 after Plan 02-01 execution*
