@@ -156,5 +156,178 @@ class TestStreamingSession(unittest.TestCase):
         )
 
 
+class TestTranscriptAssembler(unittest.TestCase):
+    """Unit tests for TranscriptAssembler (Phase 2 Plan 1)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _write_jsonl(self, records):
+        path = os.path.join(self.tmpdir.name, "transcript.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return path
+
+    def _seg(self, index, text, duration_s=10.0, close_reason="silence"):
+        return {
+            "type": "segment",
+            "index": index,
+            "text": text,
+            "close_reason": close_reason,
+            "duration_s": duration_s,
+            "samples": int(duration_s * 16000),
+            "wav": f"seg-{index:03d}.wav",
+            "attempts": 1,
+            "timestamp": "2026-05-07T14:30:22Z",
+        }
+
+    def _err(self, index, duration_s=12.3, close_reason="silence",
+             exception_type="RuntimeError", reason="x"):
+        return {
+            "type": "error",
+            "index": index,
+            "close_reason": close_reason,
+            "duration_s": duration_s,
+            "samples": int(duration_s * 16000),
+            "wav": f"seg-{index:03d}.wav",
+            "attempts": 2,
+            "exception_type": exception_type,
+            "reason": reason,
+            "timestamp": "2026-05-07T14:30:22Z",
+        }
+
+    def test_assemble_empty_jsonl(self):
+        """0 records -> empty string."""
+        path = self._write_jsonl([])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "")
+
+    def test_assemble_single_segment(self):
+        """One segment record -> its text."""
+        path = self._write_jsonl([self._seg(0, "hello world")])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "hello world")
+
+    def test_assemble_two_segments_no_overlap(self):
+        """Two non-overlapping segments are space-joined."""
+        path = self._write_jsonl([
+            self._seg(0, "alpha beta gamma"),
+            self._seg(1, "delta epsilon zeta"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "alpha beta gamma delta epsilon zeta")
+
+    def test_dedup_simple_overlap(self):
+        """Suffix/prefix overlap is removed from segment N+1."""
+        path = self._write_jsonl([
+            self._seg(0, "one two three four"),
+            self._seg(1, "three four five six"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "one two three four five six")
+
+    def test_dedup_normalization_lowercase(self):
+        """Case difference does not prevent dedup; original tokens preserved."""
+        path = self._write_jsonl([
+            self._seg(0, "Hello World"),
+            self._seg(1, "world today"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "Hello World today")
+
+    def test_dedup_normalization_punctuation(self):
+        """Trailing punctuation stripped during matching; original tokens preserved."""
+        path = self._write_jsonl([
+            self._seg(0, "это был день,"),
+            self._seg(1, "День прошёл"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "это был день, прошёл")
+
+    def test_dedup_preserves_original_casing_of_kept_tokens(self):
+        """Kept tail of segment N+1 retains original capitalization."""
+        path = self._write_jsonl([
+            self._seg(0, "we said HELLO"),
+            self._seg(1, "HELLO friend Bob"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "we said HELLO friend Bob")
+
+    def test_dedup_window_limit(self):
+        """Window cap: matches outside the window do NOT trigger dedup."""
+        prev_words = [f"p{i}" for i in range(30)]
+        next_words = [f"p{i}" for i in range(30)]
+        # The last 5 words of prev are p25..p29; first 5 of next are p0..p4.
+        # No 5-word match -> no dedup.
+        path = self._write_jsonl([
+            self._seg(0, " ".join(prev_words)),
+            self._seg(1, " ".join(next_words)),
+        ])
+        result = TranscriptAssembler(dedup_window_words=5).assemble(path)
+        self.assertEqual(result, " ".join(prev_words) + " " + " ".join(next_words))
+
+    def test_dedup_no_match(self):
+        """Disjoint segments are concatenated without removal."""
+        path = self._write_jsonl([
+            self._seg(0, "alpha beta"),
+            self._seg(1, "gamma delta"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "alpha beta gamma delta")
+
+    def test_assemble_sorts_by_index(self):
+        """Records out of file order are sorted by index before assembly."""
+        path = self._write_jsonl([
+            self._seg(2, "third"),
+            self._seg(0, "first"),
+            self._seg(1, "second"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "first second third")
+
+    def test_assemble_error_marker_format(self):
+        """Error record produces the expected Russian marker."""
+        path = self._write_jsonl([self._err(3, duration_s=12.3)])
+        result = TranscriptAssembler().assemble(path)
+        self.assertIn("[!! сегмент 3 не распознан, ~12с утрачено]", result)
+        self.assertEqual(result, "[!! сегмент 3 не распознан, ~12с утрачено]")
+
+    def test_assemble_error_breaks_dedup_chain(self):
+        """Dedup is NOT applied across an error record."""
+        path = self._write_jsonl([
+            self._seg(0, "one two three"),
+            self._err(1, duration_s=5.0),
+            self._seg(2, "three four five"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        # "three" must appear in both segments — no dedup across the gap.
+        self.assertEqual(
+            result,
+            "one two three [!! сегмент 1 не распознан, ~5с утрачено] three four five",
+        )
+
+    def test_assemble_error_at_end(self):
+        """Error record at the tail position is appended."""
+        path = self._write_jsonl([
+            self._seg(0, "alpha"),
+            self._err(1, duration_s=7.0),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "alpha [!! сегмент 1 не распознан, ~7с утрачено]")
+
+    def test_assemble_error_at_start(self):
+        """Error record as the first record is prepended."""
+        path = self._write_jsonl([
+            self._err(0, duration_s=4.0),
+            self._seg(1, "beta"),
+        ])
+        result = TranscriptAssembler().assemble(path)
+        self.assertEqual(result, "[!! сегмент 0 не распознан, ~4с утрачено] beta")
+
+
 if __name__ == "__main__":
     unittest.main()
