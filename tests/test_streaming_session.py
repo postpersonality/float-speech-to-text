@@ -582,6 +582,30 @@ class TestStreamingAsrWorker(unittest.TestCase):
         self.assertEqual(rec["text"], "ok")
         self.assertEqual(rec["attempts"], 2)
 
+    def test_model_loaded_lazily_via_factory_when_none(self):
+        """Worker built without a model loads it via factory only when a segment arrives."""
+        model = MagicMock()
+        model.recognize.return_value = "ok"
+        calls = {"n": 0}
+
+        def factory():
+            calls["n"] += 1
+            return model
+
+        worker = self._make_worker(None, model_factory=factory)
+        # No segment yet: the model must not have been loaded at construction.
+        self.assertEqual(calls["n"], 0)
+
+        worker.enqueue(self._make_seg(0))
+        worker.drain()
+        worker.stop()
+
+        self.assertEqual(calls["n"], 1)
+        records = self._read_jsonl()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["type"], "segment")
+        self.assertEqual(records[0]["text"], "ok")
+
     def test_session_guard_drops_stale_writes(self):
         model = MagicMock()
         model.recognize.return_value = "stale"

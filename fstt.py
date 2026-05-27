@@ -2336,12 +2336,31 @@ class StreamingAsrWorker:
             finally:
                 self._queue.task_done()
 
+    def _ensure_model(self):
+        """Lazily load the model via factory on first use.
+
+        Runs on the worker thread, so model loading does not block record-start.
+        """
+        if self._model is None and self._model_factory is not None:
+            self._model = self._model_factory()
+        return self._model
+
     def _process(self, seg: SegmentReady) -> None:
         wav_path = self._session.seg_wav_path(seg.segment_index)
         try:
             self._write_seg_wav(wav_path, seg.audio_data)
         except Exception as e:
             log(f"Worker WAV write failed for seg {seg.segment_index}: {e}")
+            self._append_record(self._make_error_record(
+                seg, attempts=0,
+                exc_type=type(e).__name__, reason=str(e)))
+            return
+
+        try:
+            self._ensure_model()
+        except Exception as e:
+            log(f"Worker model load failed for seg {seg.segment_index}: "
+                f"{type(e).__name__}: {e}")
             self._append_record(self._make_error_record(
                 seg, attempts=0,
                 exc_type=type(e).__name__, reason=str(e)))
@@ -3230,15 +3249,14 @@ class SpeechService:
             self._session = StreamingSession(recordings_dir, session_id)
             self._session.create_dirs()
             self._active_session_id = session_id
-            # Eagerly load ASR model (avoids first-segment latency on worker thread)
-            try:
+            # Модель здесь НЕ грузим — иначе start() блокируется на время загрузки
+            # и запись начинается с задержкой. Worker загрузит модель в фоновом
+            # потоке при первом сегменте через factory; результат кэшируется в
+            # self.model для повторного использования в следующих сессиях.
+            def _model_factory():
                 if not self.model:
                     self.model = onnx_asr.load_model(self.config.audio.MODEL_NAME)
-            except Exception as e:
-                log(f"⚠️  Streaming start: ASR model preload failed: {e}")
-
-            def _model_factory():
-                return onnx_asr.load_model(self.config.audio.MODEL_NAME)
+                return self.model
 
             self._asr_worker = StreamingAsrWorker(
                 model=self.model,
