@@ -18,6 +18,8 @@ import onnxruntime as ort
 import signal
 import json
 import os
+import re
+import hashlib
 import subprocess
 import shutil
 import shlex
@@ -575,6 +577,8 @@ class FinalizeEffect:
         config,
         window_detector=None,
         paste_rules=None,
+        word_replacements=None,
+        replacements_file=None,
     ):
         """
         Args:
@@ -584,6 +588,8 @@ class FinalizeEffect:
             config: AppConfig для задержек
             window_detector: Реализация WindowDetectorProtocol для определения активного окна
             paste_rules: PasteRulesConfig для выбора метода вставки
+            word_replacements: Список (compiled_regex, замена), если правила инжектятся напрямую
+            replacements_file: Путь к JSON-словарю; если задан, эффект грузит и перезагружает его сам
         """
         self.clipboard = clipboard
         self.paste = paste
@@ -591,6 +597,58 @@ class FinalizeEffect:
         self.config = config
         self.window_detector = window_detector
         self.paste_rules = paste_rules
+        self.replacements_file = replacements_file
+        self._replacements_hash = None
+        if replacements_file:
+            rules, digest = self._load_replacements(replacements_file)
+            self.word_replacements = rules if rules is not None else (word_replacements or [])
+            self._replacements_hash = digest
+        else:
+            self.word_replacements = word_replacements or []
+        if self.word_replacements:
+            log(f"📖 Словарь замен загружен: {len(self.word_replacements)} правил")
+
+    @staticmethod
+    def _load_replacements(path):
+        """Читает файл словаря: (rules, hash) или (None, None) при ошибке/битом JSON. Тихо."""
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return None, None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        return compile_word_replacements(data), hashlib.md5(raw).hexdigest()
+
+    def reload_replacements_if_changed(self) -> bool:
+        """Тихо проверяет файл словаря; при изменении содержимого перезагружает и логирует.
+
+        Возвращает True всегда, чтобы GLib-таймер продолжал работу. Если файл недоступен
+        (нет/занят записью) или JSON битый — старые правила сохраняются, без лога.
+        """
+        if not self.replacements_file:
+            return True
+        rules, digest = self._load_replacements(self.replacements_file)
+        if digest is None or digest == self._replacements_hash:
+            return True
+        old = len(self.word_replacements)
+        self.word_replacements = rules
+        self._replacements_hash = digest
+        log(f"🔁 Словарь замен обновлён: {old}→{len(rules)} правил")
+        return True
+
+    def apply_replacements(self, text: str) -> str:
+        """Применить словарь замен. Логирует diff если что-то изменилось."""
+        if not text or not self.word_replacements:
+            return text
+        corrected = apply_word_replacements(text, self.word_replacements)
+        if corrected != text:
+            log(f"🔁 После замен: {corrected}")
+        return corrected
 
     def smart_process(self, state: State, text: str) -> str:
         """Применить умную обработку текста если включена"""
@@ -658,7 +716,8 @@ class FinalizeEffect:
         if isinstance(action, ASRDone):
             if action.text and next.phase == Phase.IDLE:
                 log("✅ Финализация после ASR")
-                text = self.smart_process(next, action.text)
+                text = self.apply_replacements(action.text)
+                text = self.smart_process(next, text)
                 self.copy_paste(next, text)
             return
 
@@ -669,7 +728,8 @@ class FinalizeEffect:
                 base = action.text or next.recognized_text
                 if base:
                     log("✅ Финализация после LLM")
-                    text = self.smart_process(next, base)
+                    text = self.apply_replacements(base)
+                    text = self.smart_process(next, text)
                     self.copy_paste(next, text)
                 else:
                     log("⚠️  Нет текста для финализации")
@@ -1305,6 +1365,51 @@ def get_env_float(name: str, default: float) -> float:
         return default
 
 
+def load_word_replacements(path: str) -> list:
+    """Загружает словарь замен из JSON и компилирует в список (regex, замена).
+
+    Формат файла:
+        { "правильное_слово": ["вариант1", "вариант2", ...] }
+
+    Поиск case-insensitive с границами слов (\\b). Если файла нет — пустой список.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        log(f"⚠️  Не удалось загрузить словарь замен из {path}: {e}")
+        return []
+    if not isinstance(data, dict):
+        log(f"⚠️  Словарь замен {path} должен быть JSON-объектом")
+        return []
+    return compile_word_replacements(data)
+
+
+def compile_word_replacements(data: dict) -> list:
+    """Компилирует dict {канон: [варианты]} в список (regex, замена)."""
+    rules = []
+    for canonical, variants in data.items():
+        if not isinstance(canonical, str) or not isinstance(variants, list):
+            continue
+        for variant in variants:
+            if not isinstance(variant, str) or not variant.strip():
+                continue
+            pattern = re.compile(r"\b" + re.escape(variant) + r"\b", re.IGNORECASE)
+            rules.append((pattern, canonical))
+    return rules
+
+
+def apply_word_replacements(text: str, rules: list) -> str:
+    """Применяет правила замены к тексту. No-op если правил или текста нет."""
+    if not text or not rules:
+        return text
+    for pattern, replacement in rules:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 class AudioConfig:
     """Настройки для аудио записи и распознавания"""
 
@@ -1424,6 +1529,13 @@ class AppSettings:
     ASR_MAX_ATTEMPTS = get_env_int("FSTT_ASR_MAX_ATTEMPTS", 2)
     ASR_RETRY_REINIT_MODEL = get_env_bool("FSTT_ASR_RETRY_REINIT_MODEL", False)
     DEDUP_WINDOW_WORDS = get_env_int("FSTT_DEDUP_WINDOW_WORDS", 15)
+
+    # Словарь замен для коррекции распознавания
+    REPLACEMENTS_FILE = os.environ.get(
+        "FSTT_REPLACEMENTS_FILE", "./configs/word_replacements.json"
+    )
+    # Период тихой проверки файла словаря на изменения (сек)
+    REPLACEMENTS_RELOAD_SEC = get_env_int("FSTT_REPLACEMENTS_RELOAD_SEC", 60)
 
 
 class PasteRulesConfig:
@@ -3511,14 +3623,23 @@ class RecognitionWindow:
         # Загружаем сохранённые настройки
         saved_settings = SettingsPersistenceEffect.load_settings(settings_file)
 
+        # Эффект финализации сам грузит словарь замен и периодически перезагружает его
+        finalize_effect = FinalizeEffect(
+            clipboard, paste, GLib, config, window_detector, paste_rules,
+            replacements_file=config.settings.REPLACEMENTS_FILE,
+        )
+        # Тихая периодическая проверка файла словаря; лог только при реальном изменении
+        GLib.timeout_add_seconds(
+            config.settings.REPLACEMENTS_RELOAD_SEC,
+            finalize_effect.reload_replacements_if_changed,
+        )
+
         # Создаём эффекты (включаем SettingsPersistenceEffect и WindowPersistenceEffect)
         effects = [
             StartRecordingEffect(speech),
             ASREffect(speech, AsyncTaskRunner),
             # LLMEffect(post_processing, AsyncTaskRunner),  # TODO: LLM post-processing disabled - model toggle repurposed for ASR selection
-            FinalizeEffect(
-                clipboard, paste, GLib, config, window_detector, paste_rules
-            ),
+            finalize_effect,
             RestartEffect(speech, AsyncTaskRunner, AppSettings.RESTART_DELAY_SEC),
             SettingsPersistenceEffect(settings_file),
             WindowPersistenceEffect(

@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 import sys
 import os
+import json
+import tempfile
 
 # Mock 'gi' and its dependencies before importing fstt
 gi = MagicMock()
@@ -113,6 +115,81 @@ class TestFinalizeEffect(unittest.TestCase):
         callback = self.mock_glib.timeout_add.call_args[0][1]
         callback()
         self.mock_paste.paste.assert_called_with("shift_insert")
+
+class TestFinalizeEffectReplacementsReload(unittest.TestCase):
+    def setUp(self):
+        self.config = AppConfig()
+        fd, self.path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        self._write({"ASR": ["асер", "аэсэр"]})
+
+    def tearDown(self):
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+
+    def _write(self, mapping):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(mapping, f)
+
+    def _effect(self):
+        return FinalizeEffect(
+            MagicMock(), MagicMock(), MagicMock(), self.config,
+            replacements_file=self.path,
+        )
+
+    def test_constructor_loads_from_file(self):
+        effect = self._effect()
+        self.assertEqual(len(effect.word_replacements), 2)
+
+    def test_no_change_is_silent_and_keeps_rules(self):
+        effect = self._effect()
+        before = effect.word_replacements
+        with patch("fstt.log") as mock_log:
+            result = effect.reload_replacements_if_changed()
+        self.assertTrue(result)
+        self.assertIs(effect.word_replacements, before)
+        mock_log.assert_not_called()
+
+    def test_changed_content_reloads_and_logs(self):
+        effect = self._effect()
+        self._write({"ASR": ["асер"], "VAD": ["вад"], "Silero": ["силеро"]})
+        with patch("fstt.log") as mock_log:
+            effect.reload_replacements_if_changed()
+        self.assertEqual(len(effect.word_replacements), 3)
+        mock_log.assert_called_once()
+
+    def test_broken_json_keeps_old_rules_silently(self):
+        effect = self._effect()
+        before = effect.word_replacements
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"ASR": ["асер"')  # truncated mid-write
+        with patch("fstt.log") as mock_log:
+            result = effect.reload_replacements_if_changed()
+        self.assertTrue(result)
+        self.assertIs(effect.word_replacements, before)
+        mock_log.assert_not_called()
+
+    def test_missing_file_keeps_old_rules_silently(self):
+        effect = self._effect()
+        before = effect.word_replacements
+        os.unlink(self.path)
+        with patch("fstt.log") as mock_log:
+            result = effect.reload_replacements_if_changed()
+        self.assertTrue(result)
+        self.assertIs(effect.word_replacements, before)
+        mock_log.assert_not_called()
+
+    def test_reload_after_broken_then_fixed(self):
+        effect = self._effect()
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{ broken")
+        effect.reload_replacements_if_changed()
+        self._write({"VAD": ["вад"]})
+        with patch("fstt.log") as mock_log:
+            effect.reload_replacements_if_changed()
+        self.assertEqual(len(effect.word_replacements), 1)
+        mock_log.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
