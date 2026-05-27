@@ -1,0 +1,9 @@
+min_sil=450 max_seg=10 segs=108 errs=0 words=242 wer=0.852 asr_sec=7.23 avg_seg=1.30 p95_seg=2.42 thr=0.00623
+min_sil=450 max_seg=12 segs=108 errs=0 words=242 wer=0.852 asr_sec=7.08 avg_seg=1.30 p95_seg=2.42 thr=0.00623
+min_sil=450 max_seg=16 segs=108 errs=0 words=242 wer=0.852 asr_sec=7.13 avg_seg=1.30 p95_seg=2.42 thr=0.00623
+min_sil=650 max_seg=10 segs=83 errs=0 words=241 wer=0.834 asr_sec=7.16 avg_seg=1.75 p95_seg=3.98 thr=0.00623
+min_sil=650 max_seg=12 segs=83 errs=0 words=241 wer=0.834 asr_sec=6.05 avg_seg=1.75 p95_seg=3.98 thr=0.00623
+min_sil=650 max_seg=16 segs=83 errs=0 words=241 wer=0.834 asr_sec=6.02 avg_seg=1.75 p95_seg=3.98 thr=0.00623
+min_sil=850 max_seg=10 segs=65 errs=0 words=240 wer=0.825 asr_sec=5.72 avg_seg=2.34 p95_seg=5.98 thr=0.00623
+min_sil=850 max_seg=12 segs=65 errs=0 words=240 wer=0.825 asr_sec=5.78 avg_seg=2.34 p95_seg=5.98 thr=0.00623
+min_sil=850 max_seg=16 segs=65 errs=0 words=240 wer=0.825 asr_sec=5.74 avg_seg=2.34 p95_seg=5.98 thr=0.00623

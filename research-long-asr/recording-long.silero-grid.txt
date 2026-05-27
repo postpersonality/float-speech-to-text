@@ -1,0 +1,5 @@
+default: ok segs=73 words=309 wer=0.773 sec=8.17 avg_seg=2.47 p95_seg=5.95
+safe_min400_sil900_max20: ok segs=19 words=286 wer=0.772 sec=7.66 avg_seg=11.41 p95_seg=19.70
+safe_min600_sil900_max20: ok segs=19 words=286 wer=0.772 sec=8.07 avg_seg=11.41 p95_seg=19.70
+safe_min800_sil1200_max30: ok segs=11 words=279 wer=0.770 sec=8.15 avg_seg=20.42 p95_seg=28.31
+safe_min1000_sil1200_max30: ok segs=11 words=279 wer=0.770 sec=7.87 avg_seg=20.42 p95_seg=28.31
