@@ -17,6 +17,8 @@ sys.modules["gi.repository.GLib"] = MagicMock()
 # Mock onnx_asr and sounddevice as well since they might not be in the env
 sys.modules["onnx_asr"] = MagicMock()
 sys.modules["sounddevice"] = MagicMock()
+sys.modules["transformers"] = MagicMock()
+sys.modules["httpx"] = MagicMock()
 
 # Add project root to path to import fstt
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))

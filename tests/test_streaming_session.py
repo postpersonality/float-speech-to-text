@@ -38,11 +38,10 @@ class TestStreamingSession(unittest.TestCase):
 
     def test_make_session_id_format(self):
         """ID matches r"^\\d{8}-\\d{6}-[0-9a-f]{4}$" and uses UTC timestamp."""
-        fixed_dt = datetime.datetime(2026, 5, 7, 14, 30, 22)
+        fixed_dt = datetime.datetime(2026, 5, 7, 14, 30, 22, tzinfo=datetime.timezone.utc)
         with patch("fstt.datetime.datetime") as mock_dt:
-            mock_dt.utcnow.return_value = fixed_dt
-            # strftime is a real method on a real datetime; use side_effect
-            mock_dt.utcnow.return_value = fixed_dt
+            mock_dt.now.return_value = fixed_dt
+            mock_dt.UTC = datetime.timezone.utc
             sid = StreamingSession.make_session_id()
         self.assertRegex(sid, r"^\d{8}-\d{6}-[0-9a-f]{4}$")
         self.assertTrue(sid.startswith("20260507-143022-"))

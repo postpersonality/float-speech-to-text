@@ -2171,7 +2171,7 @@ class StreamingSession:
     @staticmethod
     def make_session_id() -> str:
         """UTC timestamp + 4-char hex suffix, e.g. 20260507-143022-a3f7."""
-        ts = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+        ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
         suffix = "%04x" % random.randint(0, 0xFFFF)
         return f"{ts}-{suffix}"
 
@@ -2353,6 +2353,8 @@ class StreamingAsrWorker:
             attempts = attempt
             try:
                 text = self._model.recognize(wav_path)
+                if text:
+                    log(f"📝 Распознано (сегмент {seg.segment_index}): {text}")
                 self._append_record(self._make_segment_record(
                     seg, text=text or "", attempts=attempts))
                 return
@@ -2400,7 +2402,7 @@ class StreamingAsrWorker:
             "samples": len(seg.audio_data) // 2,
             "wav": f"seg-{seg.segment_index:03d}.wav",
             "attempts": attempts,
-            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
         }
 
     def _make_error_record(
@@ -2420,7 +2422,7 @@ class StreamingAsrWorker:
             "attempts": attempts,
             "exception_type": exc_type,
             "reason": reason,
-            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
         }
 
     def _append_record(self, record: dict) -> None:
@@ -3308,10 +3310,32 @@ class SpeechService:
             # Streaming path (Phase 2): drain worker, finalize from JSONL, paste assembled text.
             with self._stream_lock:
                 self.is_recording = False
+                recording_copy = self.recording.copy()
 
             if self._endpoint_detector is not None:
                 self._endpoint_detector.flush_stop()
                 self._endpoint_detector = None
+
+            # English ASR fallback: streaming-путь не поддерживает альтернативную модель.
+            # Останавливаем worker без assemble, конкатенируем всю запись и распознаём
+            # как одну фразу через CohereOnnxEnglishRecognizer.
+            if use_alt_model:
+                worker = self._asr_worker
+                if worker is not None:
+                    worker.stop()
+                    self._asr_worker = None
+                self._active_session_id = None
+                self._session = None
+
+                if not recording_copy:
+                    log("❌ Ничего не записано")
+                    return None
+
+                audio_data = np.concatenate(recording_copy, axis=0)
+                duration = len(audio_data) / self.config.audio.SAMPLE_RATE
+                log(f"✅ Записано {len(audio_data)} сэмплов ({duration:.2f} сек)")
+                self._save_wav(audio_data)
+                return self._recognize_english_model()
 
             worker = self._asr_worker
             session = self._session
@@ -3341,13 +3365,14 @@ class SpeechService:
                 self._session = None
                 return None
 
+            log(f"📝 Распознано: {text}")
+
             # Persist final.txt next to transcript.jsonl
             try:
                 with open(session.final_path, "w", encoding="utf-8") as f:
                     f.write(text)
             except Exception as e:
                 log(f"⚠️  Failed to write final.txt: {e}")
-
             log(f"Streaming session {session.session_id} finalized: "
                 f"{len(text)} chars, {len(text.split())} words")
 
