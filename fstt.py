@@ -2565,41 +2565,109 @@ class ClipboardService:
 
     def copy_standard(self, text):
         """Копирует текст в стандартный буфер обмена (Ctrl+V)"""
-        try:
-            import pyclip
+        if shutil.which("wl-copy"):
+            return self._copy_standard_wl(text)
 
-            pyclip.copy(text)
-            log("📋 Скопировано в буфер обмена")
-            return True
-        except ImportError:
-            log("⚠️  pyclip не установлен, используйте: pip install pyclip")
-            log(
-                "⚠️  Или установите wl-clipboard для Wayland: sudo pacman -S wl-clipboard"
-            )
-            return False
-        except Exception as e:
-            log(f"❌ Ошибка копирования в буфер обмена: {e}")
-            return False
+        if shutil.which("xsel"):
+            return self._copy_standard_xsel(text)
+
+        if shutil.which("xclip"):
+            return self._copy_standard_xclip(text)
+
+        log("⚠️  Системные команды не найдены, пробую GTK Clipboard API...")
+        log("💡 Установите wl-clipboard для Wayland: sudo pacman -S wl-clipboard")
+        log("💡 Или установите xsel для X11: sudo pacman -S xsel")
+        return self._copy_standard_gtk(text)
 
     def copy_primary(self, text):
         """Копирует текст в primary selection (средняя кнопка мыши)"""
-        # Пробуем wl-copy для Wayland
         if shutil.which("wl-copy"):
             return self._copy_primary_wl(text)
 
-        # Пробуем xsel для X11
         if shutil.which("xsel"):
             return self._copy_primary_xsel(text)
 
-        # Пробуем xclip для X11
         if shutil.which("xclip"):
             return self._copy_primary_xclip(text)
 
-        # Резервный вариант: GTK Clipboard API
         log("⚠️  Системные команды не найдены, пробую GTK Clipboard API...")
         log("💡 Установите wl-clipboard для Wayland: sudo pacman -S wl-clipboard")
         log("💡 Или установите xsel для X11: sudo pacman -S xsel")
         return self._copy_primary_gtk(text)
+
+    def _copy_standard_wl(self, text):
+        """Копирует через wl-copy (Wayland)"""
+        try:
+            escaped_text = shlex.quote(text)
+            subprocess.Popen(
+                f"printf %s {escaped_text} | wl-copy &",
+                shell=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            log("📋 Скопировано в буфер обмена через wl-copy")
+            return True
+        except Exception as e:
+            log(f"❌ Ошибка при использовании wl-copy: {e}")
+            return False
+
+    def _copy_standard_xsel(self, text):
+        """Копирует через xsel (X11)"""
+        try:
+            process = subprocess.Popen(
+                ["xsel", "--clipboard", "--input"],
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            stdout, stderr = process.communicate(input=text.encode("utf-8"))
+
+            if process.returncode == 0:
+                log("📋 Скопировано в буфер обмена через xsel")
+                return True
+            else:
+                log(
+                    f"⚠️  xsel вернул код {process.returncode}: {stderr.decode('utf-8', errors='ignore')}"
+                )
+                return False
+        except Exception as e:
+            log(f"❌ Ошибка при использовании xsel: {e}")
+            return False
+
+    def _copy_standard_xclip(self, text):
+        """Копирует через xclip (X11)"""
+        try:
+            process = subprocess.Popen(
+                ["xclip", "-selection", "clipboard"],
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            stdout, stderr = process.communicate(input=text.encode("utf-8"))
+
+            if process.returncode == 0:
+                log("📋 Скопировано в буфер обмена через xclip")
+                return True
+            else:
+                log(
+                    f"⚠️  xclip вернул код {process.returncode}: {stderr.decode('utf-8', errors='ignore')}"
+                )
+                return False
+        except Exception as e:
+            log(f"❌ Ошибка при использовании xclip: {e}")
+            return False
+
+    def _copy_standard_gtk(self, text):
+        """Копирует через GTK Clipboard API"""
+        try:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clipboard.set_text(text, -1)
+            clipboard.store()
+            log("📋 Скопировано в буфер обмена через GTK")
+            return True
+        except Exception as e:
+            log(f"❌ Ошибка копирования в буфер обмена через GTK: {e}")
+            return False
 
     def _copy_primary_wl(self, text):
         """Копирует через wl-copy (Wayland)"""
