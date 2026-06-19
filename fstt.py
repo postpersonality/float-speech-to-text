@@ -1396,7 +1396,13 @@ def compile_word_replacements(data: dict) -> list:
         for variant in variants:
             if not isinstance(variant, str) or not variant.strip():
                 continue
-            pattern = re.compile(r"\b" + re.escape(variant) + r"\b", re.IGNORECASE)
+            # \b на краю варианта ставим только когда край — словесный символ.
+            # Хвостовая \b после небуквенного знака (?, точка, запятая) требует букву
+            # сразу за ним, которой в ASR-выводе нет (после знака идёт пробел или
+            # конец строки) — такой паттерн стал бы мёртвым и никогда не совпал.
+            left = r"\b" if re.match(r"\w", variant[0]) else ""
+            right = r"\b" if re.match(r"\w", variant[-1]) else ""
+            pattern = re.compile(left + re.escape(variant) + right, re.IGNORECASE)
             rules.append((pattern, canonical))
     return rules
 
