@@ -42,6 +42,10 @@ gi.require_version("GtkLayerShell", "0.1")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, GtkLayerShell, GLib, Gdk
 
+# Каталог скрипта: дефолтные пути привязаны к нему, а не к cwd, чтобы запуск
+# из ярлыка (cwd=$HOME, COSMIC игнорирует Path=) находил конфиги и словарь.
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
 
 # ============================================================================
 # REDUX АРХИТЕКТУРА - УПРАВЛЕНИЕ СОСТОЯНИЕМ
@@ -1496,7 +1500,9 @@ class AppSettings:
     )  # Варианты: "primary", "clipboard"
     AUTO_PASTE = get_env_bool("FSTT_CLIPBOARD_PASTE_ENABLED", True)
     LLM_ENABLED = get_env_bool("FSTT_LLM_ENABLED", True)
-    LLM_PROMPT_FILE = os.environ.get("FSTT_LLM_PROMPT_FILE", "prompt.md")
+    LLM_PROMPT_FILE = os.environ.get(
+        "FSTT_LLM_PROMPT_FILE", os.path.join(_APP_DIR, "prompt.md")
+    )
     LLM_TEMPERATURE = get_env_float("FSTT_LLM_TEMPERATURE", 1.0)
     LLM_MAX_RETRIES = get_env_int("FSTT_LLM_MAX_RETRIES", 2)
     LLM_TIMEOUT_SEC = get_env_int("FSTT_LLM_TIMEOUT_SEC", 60)
@@ -1530,7 +1536,9 @@ class AppSettings:
     VAD_ENERGY_RMS_THRESHOLD = get_env_float("FSTT_VAD_ENERGY_RMS_THRESHOLD", 0.006)
 
     # Streaming session storage (Phase 2)
-    RECORDINGS_DIR = os.environ.get("FSTT_RECORDINGS_DIR", "./recordings")
+    RECORDINGS_DIR = os.environ.get(
+        "FSTT_RECORDINGS_DIR", os.path.join(_APP_DIR, "recordings")
+    )
     RECORDINGS_KEEP_LAST = get_env_int("FSTT_RECORDINGS_KEEP_LAST", 10)
     ASR_MAX_ATTEMPTS = get_env_int("FSTT_ASR_MAX_ATTEMPTS", 2)
     ASR_RETRY_REINIT_MODEL = get_env_bool("FSTT_ASR_RETRY_REINIT_MODEL", False)
@@ -1538,7 +1546,7 @@ class AppSettings:
 
     # Словарь замен для коррекции распознавания
     REPLACEMENTS_FILE = os.environ.get(
-        "FSTT_REPLACEMENTS_FILE", "./configs/word_replacements.json"
+        "FSTT_REPLACEMENTS_FILE", os.path.join(_APP_DIR, "configs/word_replacements.json")
     )
     # Период тихой проверки файла словаря на изменения (сек)
     REPLACEMENTS_RELOAD_SEC = get_env_int("FSTT_REPLACEMENTS_RELOAD_SEC", 60)
@@ -4150,8 +4158,26 @@ class RecognitionWindow:
         )
 
 
+def _redirect_logs_to_file():
+    """Без терминала (запуск из .desktop) — пишем вывод в fstt.log рядом со скриптом.
+
+    Append без ротации: файл растёт бесконечно, удаление — вручную.
+    dup2 на fd 1/2 ловит и stderr/print, и C-level вывод GTK/GLib, и трейсбеки.
+    """
+    if sys.stderr is not None and sys.stderr.isatty():
+        return
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fstt.log")
+    f = open(log_path, "a", buffering=1, encoding="utf-8")
+    os.dup2(f.fileno(), 1)
+    os.dup2(f.fileno(), 2)
+    sys.stdout = f
+    sys.stderr = f
+
+
 def main():
     """Основная функция"""
+    _redirect_logs_to_file()
+    log(f"\n===== старт {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====")
     log("=" * 50)
 
     recognition_window = RecognitionWindow.create_with_defaults()

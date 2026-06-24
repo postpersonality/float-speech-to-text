@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Float Speech-to-Text
+Comment=Floating window for microphone speech recognition
+Exec=sh -c "cd /home/nikolayseliverstov/Projects/float-speech-to-text && exec /usr/bin/python3 fstt.py"
+Icon=/home/nikolayseliverstov/Projects/float-speech-to-text/assets/icon_512.png
+Terminal=false
+Categories=Utility;
