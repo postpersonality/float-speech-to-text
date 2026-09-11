@@ -28,6 +28,7 @@ import datetime
 import random
 import httpx
 import gi
+from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 # Загружаем переменные из .env файла, если он существует
@@ -685,6 +686,15 @@ class FinalizeEffect:
                 log(
                     f"ℹ️  FinalizeEffect: Активное окно не определено, используем метод по умолчанию '{paste_method}'"
                 )
+        if not state.llm_enabled and self.config.audio.MODEL_NAMES:
+            log_json(
+                stage="final",
+                model=self.config.audio.MODEL_NAMES[0],
+                text=text,
+                app=app_id,
+            )
+        else:
+            log_json(text=text, app=app_id)
 
         # Копировать в соответствующий буфер обмена
         # shift_insert требует primary selection, остальные — clipboard
@@ -891,9 +901,22 @@ class WindowPersistenceEffect:
 # ============================================================================
 
 
+FSTT_DEBUG = os.environ.get("FSTT_DEBUG", "").lower() in ("1", "true", "yes")
+_LOG_LOCK = threading.Lock()
+
+
 def log(message):
-    """Вывод отладочной информации в stderr"""
-    print(message, file=sys.stderr)
+    """Отладочный лог в stderr; печатается только при FSTT_DEBUG=1"""
+    if FSTT_DEBUG:
+        with _LOG_LOCK:
+            print(message, file=sys.stderr)
+
+
+def log_json(**fields):
+    """Основной лог: одна JSON-строка в stderr, ts добавляется автоматически"""
+    payload = {"ts": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}", **fields}
+    with _LOG_LOCK:
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
 
 
 def load_prompt_from_file(file_path: str, default_prompt: str) -> str:
@@ -1369,6 +1392,14 @@ def get_env_float(name: str, default: float) -> float:
         return default
 
 
+def get_env_list(name: str) -> list[str]:
+    """Получает список строк из переменной окружения, разделённых запятыми"""
+    value = os.environ.get(name)
+    if value is None:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 def load_word_replacements(path: str) -> list:
     """Загружает словарь замен из JSON и компилирует в список (regex, замена).
 
@@ -1428,6 +1459,7 @@ class AudioConfig:
     DTYPE = "int16"
     SAMPLE_WIDTH = 2
     MODEL_NAME = os.environ.get("FSTT_ONNX_ASR_MODEL", "gigaam-v3-e2e-rnnt")
+    MODEL_NAMES = get_env_list("FSTT_ONNX_ASR_MODELS")
     ALT_ASR_MODEL = os.environ.get(
         "FSTT_ONNX_ASR_MODEL_ALT", "tristanripke/cohere-transcribe-onnx-int8"
     )
@@ -2240,6 +2272,9 @@ class TranscriptAssembler:
 
     def assemble(self, jsonl_path: str) -> str:
         records = self._load_jsonl(jsonl_path)
+        return self.assemble_records(records)
+
+    def assemble_records(self, records: list[dict]) -> str:
         records.sort(key=lambda r: r["index"])
         parts: list[str] = []
         for i, rec in enumerate(records):
@@ -3234,6 +3269,8 @@ class SpeechService:
         self.is_recording = False
         self.stream = None
         self.model = None
+        self.models = {}
+        self._models_lock = threading.Lock()
         self.english_model = None
         self._stream_lock = threading.Lock()
 
@@ -3331,24 +3368,26 @@ class SpeechService:
             self._session = StreamingSession(recordings_dir, session_id)
             self._session.create_dirs()
             self._active_session_id = session_id
-            # Модель здесь НЕ грузим — иначе start() блокируется на время загрузки
-            # и запись начинается с задержкой. Worker загрузит модель в фоновом
-            # потоке при первом сегменте через factory; результат кэшируется в
-            # self.model для повторного использования в следующих сессиях.
-            def _model_factory():
-                if not self.model:
-                    self.model = onnx_asr.load_model(self.config.audio.MODEL_NAME)
-                return self.model
+            self._asr_worker = None
+            if not self.config.audio.MODEL_NAMES:
+                # Модель здесь НЕ грузим — иначе start() блокируется на время загрузки
+                # и запись начинается с задержкой. Worker загрузит модель в фоновом
+                # потоке при первом сегменте через factory; результат кэшируется в
+                # self.model для повторного использования в следующих сессиях.
+                def _model_factory():
+                    if not self.model:
+                        self.model = onnx_asr.load_model(self.config.audio.MODEL_NAME)
+                    return self.model
 
-            self._asr_worker = StreamingAsrWorker(
-                model=self.model,
-                session=self._session,
-                sample_rate=self.config.audio.SAMPLE_RATE,
-                max_attempts=self.config.settings.ASR_MAX_ATTEMPTS,
-                reinit_model_on_retry=self.config.settings.ASR_RETRY_REINIT_MODEL,
-                is_session_active=lambda sid, self=self: sid == self._active_session_id,
-                model_factory=_model_factory,
-            )
+                self._asr_worker = StreamingAsrWorker(
+                    model=self.model,
+                    session=self._session,
+                    sample_rate=self.config.audio.SAMPLE_RATE,
+                    max_attempts=self.config.settings.ASR_MAX_ATTEMPTS,
+                    reinit_model_on_retry=self.config.settings.ASR_RETRY_REINIT_MODEL,
+                    is_session_active=lambda sid, self=self: sid == self._active_session_id,
+                    model_factory=_model_factory,
+                )
             log(f"Streaming session started: {session_id} -> {self._session.session_dir}")
 
             self._endpoint_detector = EndpointDetector(
@@ -3437,6 +3476,22 @@ class SpeechService:
                 self._save_wav(audio_data)
                 return self._recognize_english_model()
 
+            if self.config.audio.MODEL_NAMES:
+                session = self._session
+                if session is None:
+                    log("❌ Streaming stop called without an active session")
+                    return None
+                wavs = []
+                for segment in sorted(
+                    self._segments, key=lambda item: item.segment_index
+                ):
+                    wav_path = session.seg_wav_path(segment.segment_index)
+                    self._save_segment_wav(wav_path, segment.audio_data)
+                    wavs.append((wav_path, segment.duration_s))
+                self._active_session_id = None
+                self._session = None
+                return self._recognize_ru_models(wavs, segmented=True)
+
             worker = self._asr_worker
             session = self._session
             if worker is None or session is None:
@@ -3488,6 +3543,10 @@ class SpeechService:
             close_reason=close_reason,
             segment_index=segment_index,
         )
+        if self.config.audio.MODEL_NAMES:
+            self._segments.append(segment)
+            log(f"Segment {segment_index} saved for multi-model ASR")
+            return
         worker = self._asr_worker
         if worker is None:
             # Streaming disabled mid-flight or already stopped — drop, do not crash.
@@ -3508,10 +3567,22 @@ class SpeechService:
 
         log(f"✅ Файл сохранён")
 
+    def _save_segment_wav(self, path, audio_data):
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.config.audio.SAMPLE_RATE)
+            wf.writeframes(audio_data)
+
     def _recognize(self, use_alt_model=False):
         """Распознаёт речь из WAV файла"""
         if use_alt_model:
             return self._recognize_english_model()
+
+        if self.config.audio.MODEL_NAMES:
+            return self._recognize_ru_models(
+                [(self.config.audio.WAV_FILE, 0.0)]
+            )
 
         log(f"🧠 Загружаю модель {self.config.audio.MODEL_NAME}...")
 
@@ -3533,6 +3604,67 @@ class SpeechService:
         except Exception as e:
             log(f"❌ Ошибка распознавания: {e}")
             return None
+
+    def _recognize_ru_model(self, model_name, wavs, segmented):
+        try:
+            with self._models_lock:
+                if model_name not in self.models:
+                    self.models[model_name] = onnx_asr.load_model(model_name)
+                model = self.models[model_name]
+        except Exception as e:
+            log(f"❌ Ошибка загрузки модели {model_name}: {e}")
+            return [
+                {
+                    "type": "error",
+                    "index": index,
+                    "duration_s": duration_s,
+                    "error": str(e),
+                }
+                for index, (_wav_path, duration_s) in enumerate(wavs)
+            ]
+
+        records = []
+        for index, (wav_path, duration_s) in enumerate(wavs):
+            try:
+                text = model.recognize(wav_path) or ""
+                record = {
+                    "type": "segment",
+                    "index": index,
+                    "duration_s": duration_s,
+                    "text": text,
+                }
+                fields = {"stage": "raw", "model": model_name, "text": text}
+                if segmented:
+                    fields["segment"] = index
+                log_json(**fields)
+            except Exception as e:
+                log(f"❌ Ошибка распознавания моделью {model_name}: {e}")
+                record = {
+                    "type": "error",
+                    "index": index,
+                    "duration_s": duration_s,
+                    "error": str(e),
+                }
+            records.append(record)
+        return records
+
+    def _recognize_ru_models(self, wavs, segmented=False):
+        model_names = self.config.audio.MODEL_NAMES
+        if not model_names:
+            return None
+        with ThreadPoolExecutor(max_workers=len(model_names)) as executor:
+            results = list(
+                executor.map(
+                    lambda name: self._recognize_ru_model(name, wavs, segmented),
+                    model_names,
+                )
+            )
+        first = results[0]
+        if segmented:
+            text = self._assembler.assemble_records(first)
+            return text if text.strip() else None
+        text = first[0].get("text", "") if first else ""
+        return text if text.strip() else None
 
     def _load_english_model(self):
         """Загружает Cohere English ONNX модель (lazy loading)."""
@@ -4177,8 +4309,7 @@ def _redirect_logs_to_file():
 def main():
     """Основная функция"""
     _redirect_logs_to_file()
-    log(f"\n===== старт {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====")
-    log("=" * 50)
+    log_json(event="start")
 
     recognition_window = RecognitionWindow.create_with_defaults()
     app = Gtk.Application(application_id=AppConfig.settings.APP_ID)
