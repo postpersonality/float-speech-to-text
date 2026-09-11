@@ -95,6 +95,23 @@ pip install -r requirements.txt
 *   `gigaam-v3-e2e-rnnt` для русского режима `RU`
 *   `tristanripke/cohere-transcribe-onnx-int8` для английского режима `EN`
 
+В режиме `RU` можно указать несколько моделей через запятую в переменной
+`FSTT_ONNX_ASR_MODELS`. Пробелы между идентификаторами допустимы, например:
+
+```bash
+FSTT_ONNX_ASR_MODELS=gigaam-v3-e2e-rnnt,nemo-parakeet-tdt-0.6b-v3
+```
+
+Идентификатор `nemo-parakeet-tdt-0.6b-v3` включает распознавание Parakeet TDT v3.
+Все RU-модели получают один WAV или одинаковые VAD-сегменты. Сырые результаты
+каждой модели журналируются. Только результат первой модели проходит словарь
+замен и `smart_process`, затем копируется, при необходимости вставляется и
+записывается как финальный результат.
+
+Переключатель `EN/RU` сохраняется. Режим `EN` использует одиночную Cohere-модель
+из `FSTT_ONNX_ASR_MODEL_ALT`. Если `FSTT_ONNX_ASR_MODELS` не задана, режим `RU`
+остаётся на модели из `FSTT_ONNX_ASR_MODEL`.
+
 Английский режим использует self-contained ONNX export с baked-in audio preprocessing: `transformers`, `AutoProcessor` и `trust_remote_code` не нужны. При первом использовании `EN` приложение скачает только ONNX-файлы и `tokens.txt` в локальный кэш Hugging Face.
 
 ## Запуск
