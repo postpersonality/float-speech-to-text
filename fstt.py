@@ -912,11 +912,14 @@ def log(message):
             print(message, file=sys.stderr)
 
 
+_JOURNAL = None  # fstt.log при запуске без терминала, иначе журнал идёт в stderr
+
+
 def log_json(**fields):
-    """Основной лог: одна JSON-строка в stderr, ts добавляется автоматически"""
+    """Основной лог: одна JSON-строка в журнал, ts добавляется автоматически"""
     payload = {"ts": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}", **fields}
     with _LOG_LOCK:
-        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(payload, ensure_ascii=False), file=_JOURNAL or sys.stderr)
 
 
 def load_prompt_from_file(file_path: str, default_prompt: str) -> str:
@@ -4291,19 +4294,27 @@ class RecognitionWindow:
 
 
 def _redirect_logs_to_file():
-    """Без терминала (запуск из .desktop) — пишем вывод в fstt.log рядом со скриптом.
+    """Без терминала (запуск из .desktop): JSON-журнал — в fstt.log рядом со скриптом,
+    прочий вывод (stdout/stderr, C-level вывод ALSA/PortAudio и GTK, трейсбеки) — в journald.
 
-    Append без ротации: файл растёт бесконечно, удаление — вручную.
-    dup2 на fd 1/2 ловит и stderr/print, и C-level вывод GTK/GLib, и трейсбеки.
+    journald ограничивает частоту и ротирует, поэтому шквал ошибок звуковой подсистемы
+    не попадает в журнал записей. Смотреть: journalctl --user -t fstt.
     """
+    global _JOURNAL
     if sys.stderr is not None and sys.stderr.isatty():
         return
     log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fstt.log")
-    f = open(log_path, "a", buffering=1, encoding="utf-8")
-    os.dup2(f.fileno(), 1)
-    os.dup2(f.fileno(), 2)
-    sys.stdout = f
-    sys.stderr = f
+    _JOURNAL = open(log_path, "a", buffering=1, encoding="utf-8")
+    try:
+        from systemd import journal
+
+        stream = journal.stream("fstt")
+    except (ImportError, OSError):
+        stream = _JOURNAL  # без journald — прежнее поведение
+    os.dup2(stream.fileno(), 1)
+    os.dup2(stream.fileno(), 2)
+    sys.stdout = stream
+    sys.stderr = stream
 
 
 def main():
