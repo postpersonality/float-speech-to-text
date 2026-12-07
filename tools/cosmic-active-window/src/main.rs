@@ -165,7 +165,12 @@ fn main() {
     let active_app_id = app_data
         .toplevels
         .iter()
-        .find(|toplevel| toplevel.state.contains(&State::Activated))
+        // COSMIC keeps the Xwayland Video Bridge window Activated next to the
+        // really focused window, and the bridge never takes input.
+        .find(|toplevel| {
+            toplevel.state.contains(&State::Activated)
+                && toplevel.app_id.as_deref() != Some("xwaylandvideobridge")
+        })
         .and_then(|toplevel| toplevel.app_id.clone());
 
     if let Some(app_id) = active_app_id {
