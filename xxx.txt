@@ -1,0 +1,324 @@
+[08:         wl_seat] name: seat-0
+[08:         wl_seat] capabilities: pointer keyboard touch 
+[10:    xdg_toplevel] configure: width: 0; height: 0
+[09:     xdg_surface] configure: serial: 265460
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] repeat_info: rate: 25 keys/sec; delay: 600 ms
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 265461
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 265464
+[13:      wl_pointer] enter: serial: 265466; surface: 3, x, y: 1010.082031, 899.578125
+[11:  wl_data_device] data_offer: id: 4278190080
+[4278190080:   wl_data_offer] offer: mime_type: text/plain
+[4278190080:   wl_data_offer] offer: mime_type: text/plain
+[4278190080:   wl_data_offer] offer: mime_type: text/plain;charset=utf-8
+[4278190080:   wl_data_offer] offer: mime_type: TEXT
+[4278190080:   wl_data_offer] offer: mime_type: STRING
+[4278190080:   wl_data_offer] offer: mime_type: UTF8_STRING
+[11:  wl_data_device] selection: id: 4278190080
+[13:      wl_pointer] motion: time: 56667440; x, y: 1009.636719, 899.132812
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667447; x, y: 1001.937500, 888.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667455; x, y: 947.937500, 826.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667462; x, y: 905.937500, 764.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667470; x, y: 869.937500, 706.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667477; x, y: 837.937500, 640.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667485; x, y: 811.937500, 586.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667492; x, y: 789.937500, 534.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667500; x, y: 771.937500, 490.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667507; x, y: 753.937500, 448.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667515; x, y: 737.937500, 408.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667522; x, y: 727.937500, 378.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667530; x, y: 717.937500, 352.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667537; x, y: 709.937500, 324.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667545; x, y: 703.937500, 302.863281
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667552; x, y: 701.980469, 287.214844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667560; x, y: 700.093750, 268.359375
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667567; x, y: 700.093750, 262.097656
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667575; x, y: 701.589844, 248.648438
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667582; x, y: 702.960938, 245.906250
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667590; x, y: 704.980469, 242.878906
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667597; x, y: 707.160156, 239.601562
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667605; x, y: 708.183594, 237.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667612; x, y: 709.183594, 236.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667620; x, y: 710.183594, 235.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667627; x, y: 711.183594, 234.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667635; x, y: 711.183594, 233.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667642; x, y: 712.183594, 233.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667942; x, y: 711.292969, 233.562500
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667950; x, y: 711.292969, 234.410156
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667957; x, y: 709.292969, 235.410156
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667965; x, y: 708.292969, 236.410156
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667972; x, y: 707.292969, 236.410156
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667980; x, y: 704.292969, 236.410156
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667987; x, y: 696.800781, 235.164062
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56667995; x, y: 689.609375, 230.847656
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668002; x, y: 671.746094, 221.914062
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668010; x, y: 660.457031, 214.390625
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668017; x, y: 643.695312, 203.214844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668025; x, y: 634.664062, 195.992188
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668032; x, y: 624.328125, 183.929688
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668040; x, y: 620.894531, 173.628906
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668047; x, y: 619.343750, 162.777344
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668055; x, y: 619.343750, 144.734375
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668062; x, y: 619.343750, 129.722656
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668070; x, y: 619.343750, 106.089844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668077; x, y: 623.343750, 84.089844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668085; x, y: 625.343750, 60.089844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668092; x, y: 629.343750, 38.089844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668100; x, y: 633.343750, 6.089844
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56668107; x, y: 637.343750, -15.906250
+[13:      wl_pointer] frame
+[13:      wl_pointer] leave: surface: 3
+[13:      wl_pointer] frame
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 265615
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 265617
+[14:     wl_keyboard] leave: serial: 266429; surface: 3
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 266608
+[11:  wl_data_device] data_offer: id: 4278190081
+[4278190081:   wl_data_offer] offer: mime_type: text/plain
+[4278190081:   wl_data_offer] offer: mime_type: text/plain
+[4278190081:   wl_data_offer] offer: mime_type: text/plain;charset=utf-8
+[4278190081:   wl_data_offer] offer: mime_type: TEXT
+[4278190081:   wl_data_offer] offer: mime_type: STRING
+[4278190081:   wl_data_offer] offer: mime_type: UTF8_STRING
+[11:  wl_data_device] selection: id: 4278190081
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 266610
+[13:      wl_pointer] enter: serial: 266623; surface: 3, x, y: 1266.050781, 4.031250
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56687210; x, y: 1265.000000, 5.078125
+[13:      wl_pointer] frame
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] enter: serial: 266625; surface: 3
+[14:     wl_keyboard] modifiers: serial: 266625; group: 0
+                      depressed: 00000004: Control 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 266627; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 266626; time: 0; key: 9; state: 1 (pressed)
+                      sym: Escape       (65307), utf8: '\e'
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 266628; group: 0
+                      depressed: 00000004: Control 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 266630; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 266629; time: 0; key: 9; state: 0 (released)
+                      sym: Escape       (65307), utf8: ''
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 266631; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[13:      wl_pointer] motion: time: 56688980; x, y: 1266.773438, 5.078125
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56688987; x, y: 1270.550781, 2.246094
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56688995; x, y: 1285.992188, -9.757812
+[13:      wl_pointer] frame
+[13:      wl_pointer] leave: surface: 3
+[13:      wl_pointer] frame
+[13:      wl_pointer] enter: serial: 266859; surface: 3, x, y: 219.519531, 6.550781
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694741; x, y: 216.707031, 7.957031
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694816; x, y: 216.707031, 7.050781
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694823; x, y: 215.800781, 6.148438
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694831; x, y: 214.800781, 4.148438
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694838; x, y: 213.800781, 3.148438
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694846; x, y: 212.800781, 1.148438
+[13:      wl_pointer] frame
+[13:      wl_pointer] motion: time: 56694853; x, y: 210.800781, -0.851562
+[13:      wl_pointer] frame
+[13:      wl_pointer] leave: surface: 3
+[13:      wl_pointer] frame
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 266907
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 266909
+[10:    xdg_toplevel] configure: width: 708; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 266946
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 267015
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 267775
+[11:  wl_data_device] data_offer: id: 4278190080
+[4278190080:   wl_data_offer] offer: mime_type: text/plain
+[4278190080:   wl_data_offer] offer: mime_type: text/plain
+[4278190080:   wl_data_offer] offer: mime_type: text/plain;charset=utf-8
+[4278190080:   wl_data_offer] offer: mime_type: TEXT
+[4278190080:   wl_data_offer] offer: mime_type: STRING
+[4278190080:   wl_data_offer] offer: mime_type: UTF8_STRING
+[11:  wl_data_device] selection: id: 4278190080
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 267777
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] enter: serial: 267779; surface: 3
+[14:     wl_keyboard] modifiers: serial: 267779; group: 0
+                      depressed: 00000001: Shift 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 267781; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 267780; time: 0; key: 9; state: 1 (pressed)
+                      sym: Escape       (65307), utf8: '\e'
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 267782; group: 0
+                      depressed: 00000001: Shift 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 267784; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 267783; time: 0; key: 9; state: 0 (released)
+                      sym: Escape       (65307), utf8: ''
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 267785; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 267849
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 267851
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] leave: serial: 268249; surface: 3
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 268509
+[11:  wl_data_device] data_offer: id: 4278190081
+[4278190081:   wl_data_offer] offer: mime_type: text/plain
+[4278190081:   wl_data_offer] offer: mime_type: text/plain
+[4278190081:   wl_data_offer] offer: mime_type: text/plain;charset=utf-8
+[4278190081:   wl_data_offer] offer: mime_type: TEXT
+[4278190081:   wl_data_offer] offer: mime_type: STRING
+[4278190081:   wl_data_offer] offer: mime_type: UTF8_STRING
+[11:  wl_data_device] selection: id: 4278190081
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 268511
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] enter: serial: 268513; surface: 3
+[14:     wl_keyboard] modifiers: serial: 268513; group: 0
+                      depressed: 00000004: Control 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 268515; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 268514; time: 0; key: 9; state: 1 (pressed)
+                      sym: Escape       (65307), utf8: '\e'
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 268516; group: 0
+                      depressed: 00000004: Control 
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] modifiers: serial: 268518; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[14:     wl_keyboard] key: serial: 268517; time: 0; key: 9; state: 0 (released)
+                      sym: Escape       (65307), utf8: ''
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 23059
+[14:     wl_keyboard] modifiers: serial: 268519; group: 0
+                      depressed: 00000000
+                      latched: 00000000
+                      locked: 00000000
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom activated 
+[09:     xdg_surface] configure: serial: 268613
+[10:    xdg_toplevel] configure: width: 1424; height: 1228
+                      tiled-left tiled-right tiled-top tiled-bottom 
+[09:     xdg_surface] configure: serial: 268615
+[14:     wl_keyboard] keymap: format: 1 (xkb v1), size: 69384
+[14:     wl_keyboard] leave: serial: 270308; surface: 3
+[10:    xdg_toplevel] close
