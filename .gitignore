@@ -210,3 +210,8 @@ __marimo__/
 .sisyphus
 .venv*
 .planning/
+/recordings/
+/recording-en.wav
+/research-long-asr/recording-long.wav
+/fstt.log.*
+/.codex
