@@ -2796,16 +2796,28 @@ class ClipboardService:
             return False
 
 class PasteService:
-    """Сервис для вставки текста через эмуляцию клавиатуры (wtype)"""
+    """Сервис для вставки текста через эмуляцию клавиатуры (tools/paste-keys)"""
 
-    def __init__(self, copy_method: str = None):
+    def __init__(self, copy_method: str = None, binary_path: Optional[str] = None):
         """
         Инициализация сервиса вставки
 
         Args:
             copy_method: Метод копирования ("clipboard", "primary") - опционально для обратной совместимости
+            binary_path: Путь к paste-keys; по умолчанию ищется рядом с fstt.py, затем в PATH
         """
         self.copy_method = copy_method
+        self.binary_path = binary_path or self._resolve_binary_path()
+
+    def _resolve_binary_path(self) -> Optional[str]:
+        """Ищет бинарник paste-keys по приоритету"""
+        release_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "tools/paste-keys/target/release/paste-keys",
+        )
+        if os.path.exists(release_path):
+            return release_path
+        return shutil.which("paste-keys")
 
     def paste(self, method: str = None) -> bool:
         """
@@ -2841,64 +2853,38 @@ class PasteService:
 
     def _paste_clipboard(self):
         """Эмулирует нажатие Ctrl+V для вставки из стандартного буфера обмена"""
-        if not shutil.which("wtype"):
-            log("⚠️  wtype не найден. Установите wtype: sudo pacman -S wtype")
-            return False
-
-        try:
-            # wtype -M ctrl -k v -m ctrl
-            subprocess.run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=True)
-            log("⌨️  Выполнена вставка из clipboard (Ctrl+V) через wtype")
-            return True
-        except Exception as e:
-            log(f"❌ Ошибка при выполнении wtype: {e}")
-            return False
+        return self._press(["ctrl", "v"], "из clipboard (Ctrl+V)")
 
     def _paste_ctrl_shift_v(self):
         """Эмулирует нажатие Ctrl+Shift+V для вставки текста в некоторые приложения"""
-        if not shutil.which("wtype"):
-            log("⚠️  wtype не найден. Установите wtype: sudo pacman -S wtype")
-            return False
-
-        try:
-            # wtype -M ctrl -M shift -k v -m shift -m ctrl
-            subprocess.run(
-                [
-                    "wtype",
-                    "-M",
-                    "ctrl",
-                    "-M",
-                    "shift",
-                    "-k",
-                    "v",
-                    "-m",
-                    "shift",
-                    "-m",
-                    "ctrl",
-                ],
-                check=True,
-            )
-            log("⌨️  Выполнена вставка Ctrl+Shift+V через wtype")
-            return True
-        except Exception as e:
-            log(f"❌ Ошибка при выполнении wtype: {e}")
-            return False
+        return self._press(["ctrl", "shift", "v"], "Ctrl+Shift+V")
 
     def _paste_primary(self):
         """Эмулирует нажатие Shift+Insert для вставки из primary selection"""
-        if not shutil.which("wtype"):
-            log("⚠️  wtype не найден. Установите wtype: sudo pacman -S wtype")
+        return self._press(["shift", "insert"], "из primary selection (Shift+Insert)")
+
+    def _press(self, keys: list, label: str) -> bool:
+        """Нажимает сочетание клавиш через paste-keys.
+
+        wtype -M на cosmic-comp 1.11 теряет Ctrl и Shift: композитор берёт модификаторы
+        из нажатых клавиш виртуальной клавиатуры, а не из её запроса modifiers.
+        """
+        # shortcut: обход cosmic-comp 1.11, который не применяет запрос modifiers; когда в терминале
+        # herdr-app `wtype -M ctrl -M shift -k v -m shift -m ctrl` вставит буфер, а не напечатает `v`,
+        # вернуть вызовы wtype (git log -- tools/paste-keys) и удалить tools/paste-keys.
+        if not self.binary_path:
+            log(
+                "⚠️  paste-keys не найден. Соберите: "
+                "cargo build --release --manifest-path tools/paste-keys/Cargo.toml"
+            )
             return False
 
         try:
-            # wtype -M shift -k Insert -m shift
-            subprocess.run(
-                ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"], check=True
-            )
-            log("⌨️  Выполнена вставка из primary selection (Shift+Insert) через wtype")
+            subprocess.run([self.binary_path, *keys], check=True)
+            log(f"⌨️  Выполнена вставка {label} через paste-keys")
             return True
         except Exception as e:
-            log(f"❌ Ошибка при выполнении wtype: {e}")
+            log(f"❌ Ошибка при выполнении paste-keys: {e}")
             return False
 
 

@@ -219,7 +219,7 @@ echo $DESKTOP_SESSION   # должно содержать "cosmic"
 
 **Возможные причины**:
 - Терминал не в списке `FSTT_PASTE_TERMINAL_APPS`
-- Проблемы с wtype
+- Не собран `tools/paste-keys`
 
 **Решение**:
 1. Узнайте app_id вашего терминала:
@@ -237,14 +237,14 @@ echo $DESKTOP_SESSION   # должно содержать "cosmic"
 **Симптомы**: Вставка работает в терминале, но не в браузере
 
 **Проверка**:
-1. Убедитесь, что wtype установлен:
+1. Убедитесь, что paste-keys собран:
    ```bash
-   which wtype
+   cargo build --release --manifest-path tools/paste-keys/Cargo.toml
    ```
 2. Попробуйте вручную:
    ```bash
    echo "test" | wl-copy
-   wtype -M ctrl -k v -m ctrl
+   ./tools/paste-keys/target/release/paste-keys ctrl v
    ```
 
 ### Проблема 5: fstt.py не запускается

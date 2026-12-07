@@ -38,31 +38,25 @@ class TestClipboardService(unittest.TestCase):
         service.copy_primary.assert_called_with("test text")
 
 class TestPasteService(unittest.TestCase):
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_ctrl_v(self, mock_run, mock_which):
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_ctrl_v(self, mock_run):
+        service = PasteService(binary_path="/opt/paste-keys")
 
         service.paste("ctrl_v")
 
-        mock_run.assert_called_with(['wtype', '-M', 'ctrl', '-k', 'v', '-m', 'ctrl'], check=True)
+        mock_run.assert_called_with(["/opt/paste-keys", "ctrl", "v"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_shift_insert(self, mock_run, mock_which):
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_shift_insert(self, mock_run):
+        service = PasteService(binary_path="/opt/paste-keys")
 
         service.paste("shift_insert")
 
-        mock_run.assert_called_with(['wtype', '-M', 'shift', '-k', 'Insert', '-m', 'shift'], check=True)
+        mock_run.assert_called_with(["/opt/paste-keys", "shift", "insert"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_auto_fallback(self, mock_run, mock_which):
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_auto_fallback(self, mock_run):
+        service = PasteService(binary_path="/opt/paste-keys")
 
         # Unknown explicit method should return False and not call subprocess
         result = service.paste("unknown_method")

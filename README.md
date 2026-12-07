@@ -20,7 +20,7 @@
 *   **Интеграция с буфером обмена:**
     *   Поддержка стандартного буфера обмена (`Ctrl+V`).
     *   Поддержка Primary Selection (выделение мышью / средняя кнопка).
-*   **Автоматическая вставка:** Эмуляция нажатия клавиш (через `wtype`) для мгновенной вставки распознанного текста в активное поле ввода.
+*   **Автоматическая вставка:** Эмуляция нажатия клавиш (через `tools/paste-keys`) для мгновенной вставки распознанного текста в активное поле ввода.
 *   **Сохранение состояния:** Запоминает позицию окна на экране.
 
 ## Установка и Зависимости
@@ -37,7 +37,7 @@ sudo pacman -S gtk3 gtk-layer-shell
 
 # Инструменты для работы с буфером обмена
 # Для Wayland:
-sudo pacman -S wl-clipboard wtype
+sudo pacman -S wl-clipboard
 # Для X11:
 sudo pacman -S xsel xclip
 ```
@@ -50,7 +50,7 @@ sudo apt install gir1.2-gtk-3.0 gir1.2-gtk-layer-shell-0.1 python3-gi python3-gi
 
 # Инструменты для работы с буфером обмена
 # Для Wayland:
-sudo apt install wl-clipboard wtype
+sudo apt install wl-clipboard
 # Для X11:
 sudo apt install xsel xclip
 ```
@@ -63,13 +63,13 @@ sudo dnf install gtk3 gtk-layer-shell python3-gobject
 
 # Инструменты для работы с буфером обмена
 # Для Wayland:
-sudo dnf install wl-clipboard wtype
+sudo dnf install wl-clipboard
 # Для X11:
 sudo dnf install xsel xclip
 ```
 
 *   **wl-clipboard**: Для работы с буфером обмена в Wayland.
-*   **wtype**: Для эмуляции нажатия клавиш (авто-вставка) в Wayland.
+*   **tools/paste-keys**: Для эмуляции нажатия клавиш (авто-вставка) в Wayland. Соберите: `cargo build --release --manifest-path tools/paste-keys/Cargo.toml`. `wtype` не годится: на cosmic-comp 1.11 его `-M ctrl` не доходит до приложения.
 *   **gtk-layer-shell**: Библиотека для создания плавающих окон в Wayland.
 
 ### Python зависимости

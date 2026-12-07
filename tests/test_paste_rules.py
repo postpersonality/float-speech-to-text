@@ -327,68 +327,42 @@ class TestWindowDetector(unittest.TestCase):
 class TestPasteService(unittest.TestCase):
     """Test suite for PasteService - keyboard emulation for text pasting"""
 
-    @patch("shutil.which")
+    BINARY = "/opt/paste-keys"
+
     @patch("subprocess.run")
-    def test_paste_ctrl_v_method(self, mock_run, mock_which):
-        """Paste with ctrl_v method should call correct wtype command"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_ctrl_v_method(self, mock_run):
+        """Paste with ctrl_v method should press Ctrl+V through paste-keys"""
+        service = PasteService(binary_path=self.BINARY)
 
         result = service.paste("ctrl_v")
 
         self.assertTrue(result)
-        mock_run.assert_called_with(
-            ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=True
-        )
+        mock_run.assert_called_with([self.BINARY, "ctrl", "v"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_shift_insert_method(self, mock_run, mock_which):
-        """Paste with shift_insert method should call correct wtype command"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_shift_insert_method(self, mock_run):
+        """Paste with shift_insert method should press Shift+Insert through paste-keys"""
+        service = PasteService(binary_path=self.BINARY)
 
         result = service.paste("shift_insert")
 
         self.assertTrue(result)
-        mock_run.assert_called_with(
-            ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"], check=True
-        )
+        mock_run.assert_called_with([self.BINARY, "shift", "insert"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_ctrl_shift_v_method(self, mock_run, mock_which):
-        """Paste with ctrl_shift_v method should call correct wtype command"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+    def test_paste_ctrl_shift_v_method(self, mock_run):
+        """Paste with ctrl_shift_v method should press Ctrl+Shift+V through paste-keys"""
+        service = PasteService(binary_path=self.BINARY)
 
         result = service.paste("ctrl_shift_v")
 
         self.assertTrue(result)
-        # Verify the exact command for ctrl_shift_v
-        mock_run.assert_called_with(
-            [
-                "wtype",
-                "-M",
-                "ctrl",
-                "-M",
-                "shift",
-                "-k",
-                "v",
-                "-m",
-                "shift",
-                "-m",
-                "ctrl",
-            ],
-            check=True,
-        )
+        mock_run.assert_called_with([self.BINARY, "ctrl", "shift", "v"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_paste_unknown_method_returns_false(self, mock_run, mock_which):
+    def test_paste_unknown_method_returns_false(self, mock_run):
         """Unknown paste method should return False"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService()
+        service = PasteService(binary_path=self.BINARY)
 
         result = service.paste("unknown_method")
 
@@ -396,63 +370,68 @@ class TestPasteService(unittest.TestCase):
         # subprocess.run should not be called for unknown method
         mock_run.assert_not_called()
 
+    @patch("subprocess.run")
     @patch("shutil.which")
-    def test_paste_wtype_not_found_returns_false(self, mock_which):
-        """Should return False when wtype is not found"""
+    @patch("os.path.exists")
+    def test_paste_binary_not_found_returns_false(self, mock_exists, mock_which, mock_run):
+        """Should return False when paste-keys is neither built nor in PATH"""
+        mock_exists.return_value = False
         mock_which.return_value = None
         service = PasteService()
 
         result = service.paste("ctrl_v")
 
         self.assertFalse(result)
+        mock_run.assert_not_called()
 
-    @patch("shutil.which")
-    @patch("subprocess.run")
-    def test_paste_subprocess_error_returns_false(self, mock_run, mock_which):
-        """Should return False when subprocess raises exception"""
-        mock_which.return_value = "/usr/bin/wtype"
-        mock_run.side_effect = Exception("wtype execution failed")
+    @patch("os.path.exists")
+    def test_resolves_built_binary_next_to_fstt(self, mock_exists):
+        """Built tools/paste-keys binary is found regardless of the working directory"""
+        mock_exists.return_value = True
+
         service = PasteService()
+
+        expected = os.path.join(
+            os.path.dirname(os.path.abspath(sys.modules["fstt"].__file__)),
+            "tools/paste-keys/target/release/paste-keys",
+        )
+        self.assertEqual(service.binary_path, expected)
+
+    @patch("subprocess.run")
+    def test_paste_subprocess_error_returns_false(self, mock_run):
+        """Should return False when subprocess raises exception"""
+        mock_run.side_effect = Exception("paste-keys execution failed")
+        service = PasteService(binary_path=self.BINARY)
 
         result = service.paste("ctrl_v")
 
         self.assertFalse(result)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_backward_compatibility_primary_method(self, mock_run, mock_which):
+    def test_backward_compatibility_primary_method(self, mock_run):
         """Should support backward compatibility with copy_method='primary'"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService(copy_method="primary")
+        service = PasteService(copy_method="primary", binary_path=self.BINARY)
 
         result = service.paste(None)  # None triggers backward compat mode
 
         self.assertTrue(result)
         # Primary should result in shift_insert
-        mock_run.assert_called_with(
-            ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"], check=True
-        )
+        mock_run.assert_called_with([self.BINARY, "shift", "insert"], check=True)
 
-    @patch("shutil.which")
     @patch("subprocess.run")
-    def test_backward_compatibility_clipboard_method(self, mock_run, mock_which):
+    def test_backward_compatibility_clipboard_method(self, mock_run):
         """Should support backward compatibility with copy_method='clipboard'"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService(copy_method="clipboard")
+        service = PasteService(copy_method="clipboard", binary_path=self.BINARY)
 
         result = service.paste(None)  # None triggers backward compat mode
 
         self.assertTrue(result)
         # Clipboard should result in ctrl_v
-        mock_run.assert_called_with(
-            ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=True
-        )
+        mock_run.assert_called_with([self.BINARY, "ctrl", "v"], check=True)
 
-    @patch("shutil.which")
-    def test_paste_multiple_calls_are_independent(self, mock_which):
+    def test_paste_multiple_calls_are_independent(self):
         """Multiple paste calls should not affect each other"""
-        mock_which.return_value = "/usr/bin/wtype"
-        service = PasteService(copy_method="primary")
+        service = PasteService(copy_method="primary", binary_path=self.BINARY)
 
         # First call with explicit method
         with patch("subprocess.run"):
